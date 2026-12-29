@@ -95,3 +95,26 @@ function(gfxbox_register_shader)
         add_dependencies(gfxbox_shaders "${_copy_target}")
     endif()
 endfunction()
+
+function(gfxbox_stage_shader_file)
+    cmake_parse_arguments(ARG "" "SOURCE;DEST_REL" "" ${ARGN})
+    if(NOT ARG_SOURCE OR NOT ARG_DEST_REL)
+        message(FATAL_ERROR "gfxbox_stage_shader_file requires SOURCE and DEST_REL")
+    endif()
+
+    get_filename_component(_abs_source "${ARG_SOURCE}" ABSOLUTE)
+    string(REPLACE "/" "_" _safe_id "${ARG_DEST_REL}")
+    string(REPLACE "." "_" _safe_id "${_safe_id}")
+    set(_runtime_copy "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/shaders/${ARG_DEST_REL}")
+
+    set(_copy_target "gfxbox_shader_stage_${_safe_id}")
+    if(NOT TARGET "${_copy_target}")
+        add_custom_target("${_copy_target}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_abs_source}" "${_runtime_copy}"
+            DEPENDS "${_abs_source}"
+            COMMENT "Staging shader include ${ARG_DEST_REL}"
+            VERBATIM
+        )
+        add_dependencies(gfxbox_shaders "${_copy_target}")
+    endif()
+endfunction()

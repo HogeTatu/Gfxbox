@@ -44,6 +44,53 @@ add_library(gfxbox_core STATIC
     src/samples/clear_color/clear_color_sample.cpp
     src/samples/hello_triangle/hello_triangle_sample.h
     src/samples/hello_triangle/hello_triangle_sample.cpp
+    src/samples/meshlet/meshlet_builder.h
+    src/samples/meshlet/meshlet_builder.cpp
+    src/samples/meshlet/meshlet_sample.h
+    src/samples/meshlet/meshlet_sample.cpp
+)
+
+# Opt-in utilities for experiments that choose to use them (kept separate from thin core).
+add_library(gfxbox_utils STATIC
+    src/utils/camera.h
+    src/utils/camera.cpp
+    src/utils/gpu_timer.h
+    src/utils/gpu_timer.cpp
+    src/utils/mesh_loader.h
+    src/utils/mesh_loader.cpp
+)
+
+target_include_directories(gfxbox_utils PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(gfxbox_utils PUBLIC
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    GFXBOX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+target_compile_definitions(gfxbox_utils PRIVATE
+    _CRT_SECURE_NO_WARNINGS
+)
+
+if(MSVC)
+    target_compile_options(gfxbox_utils PRIVATE
+        /W4
+        /permissive-
+        /utf-8
+        /EHsc
+    )
+endif()
+
+target_link_libraries(gfxbox_utils PUBLIC
+    imgui
+    meshoptimizer
+    cgltf
+    fast_obj
+    d3d12
 )
 
 target_include_directories(gfxbox_core PUBLIC
@@ -68,6 +115,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(gfxbox_core PUBLIC
+    gfxbox_utils
     imgui
     d3d12
     dxgi
@@ -88,6 +136,41 @@ gfxbox_register_shader(
 gfxbox_register_shader(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/hello_triangle/hello_triangle.hlsl"
     DEST_REL "hello_triangle/hello_triangle.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+
+gfxbox_stage_shader_file(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet/meshlet_common.hlsli"
+    DEST_REL "meshlet/meshlet_common.hlsli"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet/meshlet.hlsl"
+    DEST_REL "meshlet/meshlet.hlsl"
+    ENTRY "ASMain"
+    PROFILE "as_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet/meshlet.hlsl"
+    DEST_REL "meshlet/meshlet.hlsl"
+    ENTRY "MSMain"
+    PROFILE "ms_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet/meshlet.hlsl"
+    DEST_REL "meshlet/meshlet.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet/frustum_lines.hlsl"
+    DEST_REL "meshlet/frustum_lines.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet/frustum_lines.hlsl"
+    DEST_REL "meshlet/frustum_lines.hlsl"
     ENTRY "PSMain"
     PROFILE "ps_6_0"
 )
@@ -131,6 +214,9 @@ set_tests_properties(cli.list PROPERTIES PASS_REGULAR_EXPRESSION "clear_color")
 add_test(NAME cli.list_hello_triangle COMMAND gfxbox --list)
 set_tests_properties(cli.list_hello_triangle PROPERTIES PASS_REGULAR_EXPRESSION "hello_triangle")
 
+add_test(NAME cli.list_meshlet COMMAND gfxbox --list)
+set_tests_properties(cli.list_meshlet PROPERTIES PASS_REGULAR_EXPRESSION "meshlet")
+
 add_test(NAME cli.invalid_sample COMMAND gfxbox --sample does_not_exist)
 set_tests_properties(cli.invalid_sample PROPERTIES WILL_FAIL TRUE)
 
@@ -163,3 +249,4 @@ endfunction()
 
 gfxbox_add_sample_smoke_test(ID clear_color EXPECT_NON_UNIFORM OFF)
 gfxbox_add_sample_smoke_test(ID hello_triangle EXPECT_NON_UNIFORM ON)
+gfxbox_add_sample_smoke_test(ID meshlet EXPECT_NON_UNIFORM ON)

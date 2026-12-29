@@ -75,3 +75,6 @@ Testing/
 artifacts/
 imgui.ini
 
+# External 3D assets (local only)
+assets/external/
+
