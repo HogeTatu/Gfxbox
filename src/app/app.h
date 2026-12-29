@@ -41,6 +41,7 @@ private:
     std::string currentSampleId_;
     PendingTransition pendingTransition_{ TransitionNone{} };
     std::optional<std::filesystem::path> manualScreenshotPath_;
+    bool vsyncEnabled_ = true;
 };
 
 } // namespace gfxbox

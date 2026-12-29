@@ -165,7 +165,7 @@ int App::Run(const CliOptions& options, const SampleRegistry& registry) {
         }
 
         std::string captureError;
-        const bool vsync = !options.maxFrames.has_value();
+        const bool vsync = !options.maxFrames.has_value() && vsyncEnabled_;
         if (!gfx_.EndFrame(vsync, capturePathPtr, &captureError)) {
             if (capturePathPtr != nullptr && !captureError.empty()) {
                 std::fprintf(stderr, "[ScreenCapture] %s\n", captureError.c_str());
@@ -321,6 +321,13 @@ void App::DrawActiveSampleOverlay(const SampleRegistry& registry) {
         gfx_.Height(),
         gfx_.AdapterName().empty() ? "GPU" : gfx_.AdapterName().c_str(),
         gfx_.IsWarp() ? " [WARP]" : "");
+
+    ImGui::SameLine();
+    ImGui::Checkbox("VSync", &vsyncEnabled_);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Toggle VSync (uses DXGI ALLOW_TEARING when OFF%s)",
+            gfx_.IsAllowTearingSupported() ? "" : " - unsupported on this adapter");
+    }
 
     ImGui::SameLine();
     if (ImGui::Button("Save Screenshot")) {

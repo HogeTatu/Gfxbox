@@ -57,6 +57,16 @@ bool GfxContext::Initialize(HWND hwnd, uint32_t width, uint32_t height, const Gf
         return false;
     }
 
+    BOOL tearingSupported = FALSE;
+    if (SUCCEEDED(factory_->CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            &tearingSupported,
+            sizeof(tearingSupported)))) {
+        allowTearing_ = (tearingSupported == TRUE);
+    } else {
+        allowTearing_ = false;
+    }
+
     ComPtr<IDXGIAdapter1> adapter;
     if (options.useWarp) {
         hr = factory_->EnumWarpAdapter(IID_PPV_ARGS(&adapter));
@@ -132,6 +142,7 @@ bool GfxContext::Initialize(HWND hwnd, uint32_t width, uint32_t height, const Gf
     swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     swapDesc.BufferCount = kBackBufferCount;
     swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    swapDesc.Flags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
     ComPtr<IDXGISwapChain1> swapChain1;
     hr = factory_->CreateSwapChainForHwnd(
@@ -274,6 +285,7 @@ void GfxContext::Shutdown() {
     height_ = 0;
     frameIndex_ = 0;
     isWarp_ = false;
+    allowTearing_ = false;
     initialized_ = false;
 }
 
@@ -340,12 +352,13 @@ bool GfxContext::Resize(uint32_t width, uint32_t height) {
         bb.Reset();
     }
 
+    const UINT swapFlags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
     const HRESULT hr = swapChain_->ResizeBuffers(
         kBackBufferCount,
         width,
         height,
         kBackBufferFormat,
-        0
+        swapFlags
     );
     if (FAILED(hr)) {
         std::fprintf(stderr, "[GfxContext] ResizeBuffers(%ux%u) failed (hr=0x%08X).\n",
@@ -471,7 +484,9 @@ bool GfxContext::EndFrame(
         commandQueue_->ExecuteCommandLists(1, lists);
     }
 
-    const HRESULT presentHr = swapChain_->Present(vsync ? 1 : 0, 0);
+    const UINT syncInterval = vsync ? 1u : 0u;
+    const UINT presentFlags = (!vsync && allowTearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    const HRESULT presentHr = swapChain_->Present(syncInterval, presentFlags);
     if (FAILED(presentHr)) {
         std::fprintf(stderr, "[GfxContext] Present failed (hr=0x%08X).\n", static_cast<unsigned>(presentHr));
         diagnostics_.PollMessages(device_.Get());

@@ -312,6 +312,27 @@ void RunD3D12RegressionTests() {
         sample.OnUpdate(frame);
         sample.OnRender(gfx, frame);
         imgui.Render(frame.cmdList, frame.backBufferRtv);
+        const bool useVsync = (idx % 2 == 1);
+        GFX_EXPECT(gfx.EndFrame(useVsync));
+    }
+
+    // Exercise ResizeBuffers + ALLOW_TEARING flag consistency and post-resize Present.
+    GFX_EXPECT(gfx.Resize(800, 450));
+    sample.OnResize(gfx, 800, 450);
+    {
+        window.PollEvents();
+        timer.Tick();
+        imgui.BeginFrame();
+        sample.OnGui(gfx);
+
+        FrameContext frame{};
+        GFX_EXPECT(gfx.BeginFrame(frame));
+        frame.deltaSeconds = timer.DeltaSeconds();
+        frame.elapsedSeconds = timer.ElapsedSeconds();
+        frame.sampleFrameCount = _countof(kSubdivSequence);
+        sample.OnUpdate(frame);
+        sample.OnRender(gfx, frame);
+        imgui.Render(frame.cmdList, frame.backBufferRtv);
         GFX_EXPECT(gfx.EndFrame(false));
     }
 

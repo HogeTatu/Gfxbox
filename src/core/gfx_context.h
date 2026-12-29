@@ -57,6 +57,7 @@ public:
     uint32_t CurrentBackBufferIndex() const { return frameIndex_; }
     const std::string& AdapterName() const { return adapterName_; }
     bool IsWarp() const { return isWarp_; }
+    bool IsAllowTearingSupported() const { return allowTearing_; }
     bool IsDebugLayerEnabled() const { return diagnostics_.IsDebugLayerEnabled(); }
     D3D12Diagnostics& Diagnostics() { return diagnostics_; }
     const D3D12Diagnostics& Diagnostics() const { return diagnostics_; }
@@ -91,6 +92,7 @@ private:
     uint32_t frameIndex_ = 0;
     std::string adapterName_;
     bool isWarp_ = false;
+    bool allowTearing_ = false;
     bool initialized_ = false;
 };
 
