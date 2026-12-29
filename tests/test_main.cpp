@@ -1,0 +1,284 @@
+#include "app/cli_options.h"
+#include "app/sample_registry.h"
+#include "core/screen_capture.h"
+#include "core/shader_compiler.h"
+#include "samples/register_samples.h"
+
+#include <Windows.h>
+#include <objbase.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+class ComScope {
+public:
+    ComScope() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        initialized_ = SUCCEEDED(hr);
+    }
+    ~ComScope() {
+        if (initialized_) {
+            CoUninitialize();
+        }
+    }
+private:
+    bool initialized_ = false;
+};
+
+int gFailures = 0;
+
+void ExpectTrue(bool cond, const char* expr, const char* file, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s:%d: Expected true: %s\n", file, line, expr);
+        ++gFailures;
+    }
+}
+
+#define GFX_EXPECT(expr) ExpectTrue((expr), #expr, __FILE__, __LINE__)
+
+void RunUnitTests() {
+    using namespace gfxbox;
+
+    // 1. CLI default empty args
+    {
+        const char* argv[] = { "gfxbox.exe" };
+        const CliParseResult res = ParseCliOptions(1, argv);
+        GFX_EXPECT(res.ok);
+        GFX_EXPECT(res.exitCode == kExitOk);
+        GFX_EXPECT(!res.options.showHelp);
+        GFX_EXPECT(!res.options.listSamples);
+        GFX_EXPECT(!res.options.sampleId.has_value());
+        GFX_EXPECT(!res.options.maxFrames.has_value());
+        GFX_EXPECT(!res.options.strictD3D12);
+        GFX_EXPECT(!res.options.useWarp);
+        GFX_EXPECT(!res.options.noUi);
+    }
+
+    // 2. CLI valid flags
+    {
+        const char* argv[] = {
+            "gfxbox.exe", "-s", "hello_triangle", "--frames", "5",
+            "--strict-d3d12", "--warp", "--no-ui", "--screenshot", "artifacts/out.png"
+        };
+        const CliParseResult res = ParseCliOptions(10, argv);
+        GFX_EXPECT(res.ok);
+        GFX_EXPECT(res.options.sampleId.has_value() && *res.options.sampleId == "hello_triangle");
+        GFX_EXPECT(res.options.maxFrames.has_value() && *res.options.maxFrames == 5);
+        GFX_EXPECT(res.options.strictD3D12);
+        GFX_EXPECT(res.options.useWarp);
+        GFX_EXPECT(res.options.noUi);
+        GFX_EXPECT(res.options.screenshotPath.has_value());
+    }
+
+    // 3. CLI help & list
+    {
+        const char* argvHelp[] = { "gfxbox.exe", "-h" };
+        const CliParseResult resHelp = ParseCliOptions(2, argvHelp);
+        GFX_EXPECT(resHelp.ok && resHelp.options.showHelp);
+
+        const char* argvList[] = { "gfxbox.exe", "--list" };
+        const CliParseResult resList = ParseCliOptions(2, argvList);
+        GFX_EXPECT(resList.ok && resList.options.listSamples);
+    }
+
+    // 4. CLI invalid inputs
+    {
+        const char* badFramesZero[] = { "gfxbox.exe", "--frames", "0" };
+        GFX_EXPECT(!ParseCliOptions(3, badFramesZero).ok);
+
+        const char* badFramesNeg[] = { "gfxbox.exe", "--frames", "-3" };
+        GFX_EXPECT(!ParseCliOptions(3, badFramesNeg).ok);
+
+        const char* badFramesText[] = { "gfxbox.exe", "--frames", "abc" };
+        GFX_EXPECT(!ParseCliOptions(3, badFramesText).ok);
+
+        const char* badFramesTrailing[] = { "gfxbox.exe", "--frames", "5abc" };
+        GFX_EXPECT(!ParseCliOptions(3, badFramesTrailing).ok);
+
+        const char* missingSample[] = { "gfxbox.exe", "--sample" };
+        GFX_EXPECT(!ParseCliOptions(2, missingSample).ok);
+
+        const char* missingScreenshot[] = { "gfxbox.exe", "--screenshot" };
+        GFX_EXPECT(!ParseCliOptions(2, missingScreenshot).ok);
+
+        const char* unknownFlag[] = { "gfxbox.exe", "--bogus-flag" };
+        const CliParseResult badRes = ParseCliOptions(2, unknownFlag);
+        GFX_EXPECT(!badRes.ok);
+        GFX_EXPECT(badRes.exitCode == kExitCliError);
+        GFX_EXPECT(!badRes.errorMessage.empty());
+    }
+
+    // 5. SampleRegistry tests
+    {
+        SampleRegistry registry;
+        RegisterAllSamples(registry);
+        GFX_EXPECT(registry.Entries().size() >= 2);
+        GFX_EXPECT(registry.Find("clear_color") != nullptr);
+        GFX_EXPECT(registry.Find("hello_triangle") != nullptr);
+        GFX_EXPECT(registry.Find("does_not_exist") == nullptr);
+        GFX_EXPECT(registry.Create("clear_color") != nullptr);
+        GFX_EXPECT(registry.Create("hello_triangle") != nullptr);
+
+        SampleEntry dup{};
+        dup.info.id = "clear_color";
+        dup.info.name = "Dup";
+        dup.factory = []() { return nullptr; };
+        GFX_EXPECT(!registry.Register(dup));
+
+        SampleEntry emptyId{};
+        emptyId.factory = []() { return nullptr; };
+        GFX_EXPECT(!registry.Register(emptyId));
+    }
+
+    // 6. ScreenCapture uniformity analysis helper
+    {
+        PngImage uniform{};
+        uniform.width = 4;
+        uniform.height = 4;
+        uniform.rgba.resize(4 * 4 * 4);
+        for (size_t i = 0; i < 16; ++i) {
+            uniform.rgba[i * 4 + 0] = 30;
+            uniform.rgba[i * 4 + 1] = 60;
+            uniform.rgba[i * 4 + 2] = 90;
+            uniform.rgba[i * 4 + 3] = 255;
+        }
+        const PngUniformityStats uStats = ScreenCapture::AnalyzeUniformity(uniform);
+        GFX_EXPECT(uStats.isUniform);
+        GFX_EXPECT(uStats.distinctRgbCount == 1);
+
+        PngImage gradient = uniform;
+        gradient.rgba[0] = 200;
+        gradient.rgba[4] = 100;
+        const PngUniformityStats gStats = ScreenCapture::AnalyzeUniformity(gradient);
+        GFX_EXPECT(!gStats.isUniform);
+        GFX_EXPECT(gStats.distinctRgbCount == 3);
+    }
+
+    std::printf("[PASS] Unit tests completed.\n");
+}
+
+void RunShaderTests() {
+    using namespace gfxbox;
+
+    ShaderCompiler compiler;
+    GFX_EXPECT(compiler.Initialize());
+
+    struct ShaderTarget {
+        const char* path;
+        const char* entry;
+        const char* profile;
+    };
+
+    const ShaderTarget kTargets[] = {
+        { "hello_triangle/hello_triangle.hlsl", "VSMain", "vs_6_0" },
+        { "hello_triangle/hello_triangle.hlsl", "PSMain", "ps_6_0" },
+    };
+
+    for (const auto& target : kTargets) {
+        ShaderCompileDesc desc{};
+        desc.sourcePath = target.path;
+        desc.entryPoint = target.entry;
+        desc.targetProfile = target.profile;
+        const ShaderCompileResult res = compiler.CompileFromFile(desc);
+        GFX_EXPECT(res.success);
+        GFX_EXPECT(res.bytecode != nullptr && res.bytecode->GetBufferSize() > 0);
+        if (res.success) {
+            std::printf("[SHADER OK] %s (%s / %s, %zu bytes)\n",
+                target.path, target.entry, target.profile,
+                static_cast<size_t>(res.bytecode->GetBufferSize()));
+        }
+    }
+
+    // Negative check: invalid HLSL must fail cleanly with diagnostic output.
+    {
+        ShaderCompileDesc badDesc{};
+        badDesc.entryPoint = "VSMain";
+        badDesc.targetProfile = "vs_6_0";
+        const ShaderCompileResult badRes = compiler.CompileFromSource(
+            "float4 VSMain() : SV_POSITION { return undefined_symbol; }",
+            "invalid_test.hlsl",
+            badDesc
+        );
+        GFX_EXPECT(!badRes.success);
+        GFX_EXPECT(!badRes.errorMessage.empty());
+    }
+
+    std::printf("[PASS] Shader compilation tests completed.\n");
+}
+
+void VerifyPngFile(const std::filesystem::path& pngPath, bool expectNonUniform) {
+    using namespace gfxbox;
+
+    std::error_code ec;
+    GFX_EXPECT(std::filesystem::exists(pngPath, ec));
+    GFX_EXPECT(std::filesystem::file_size(pngPath, ec) > 0);
+
+    PngImage img{};
+    std::string err;
+    const bool loaded = ScreenCapture::LoadPngRgba(pngPath, img, &err);
+    if (!loaded) {
+        std::fprintf(stderr, "[FAIL] Failed to decode PNG '%s': %s\n",
+            pngPath.string().c_str(), err.c_str());
+        ++gFailures;
+        return;
+    }
+
+    GFX_EXPECT(img.width > 0);
+    GFX_EXPECT(img.height > 0);
+
+    const PngUniformityStats stats = ScreenCapture::AnalyzeUniformity(img);
+    std::printf("[PNG] %s: %ux%u, distinctRGB=%zu, R=[%u,%u], G=[%u,%u], B=[%u,%u]\n",
+        pngPath.string().c_str(),
+        stats.width,
+        stats.height,
+        stats.distinctRgbCount,
+        stats.minR, stats.maxR,
+        stats.minG, stats.maxG,
+        stats.minB, stats.maxB);
+
+    if (expectNonUniform) {
+        GFX_EXPECT(!stats.isUniform);
+        GFX_EXPECT(stats.distinctRgbCount >= 16);
+    } else {
+        GFX_EXPECT(stats.isUniform);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ComScope comScope;
+
+    if (argc >= 3 && std::string_view(argv[1]) == "--suite") {
+        const std::string_view suite = argv[2];
+        if (suite == "unit") {
+            RunUnitTests();
+        } else if (suite == "shaders") {
+            RunShaderTests();
+        } else {
+            std::fprintf(stderr, "Unknown test suite '%s'.\n", argv[2]);
+            return 2;
+        }
+    } else if (argc >= 3 && std::string_view(argv[1]) == "--verify-png") {
+        bool expectNonUniform = false;
+        for (int i = 3; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--expect-non-uniform") {
+                expectNonUniform = true;
+            }
+        }
+        VerifyPngFile(std::filesystem::path(argv[2]), expectNonUniform);
+    } else {
+        std::fprintf(stderr,
+            "Usage:\n"
+            "  gfxbox_tests --suite <unit|shaders>\n"
+            "  gfxbox_tests --verify-png <path> [--expect-non-uniform]\n");
+        return 2;
+    }
+
+    return (gFailures == 0) ? 0 : 1;
+}
