@@ -2,7 +2,10 @@
 #include "app/sample_registry.h"
 #include "core/screen_capture.h"
 #include "core/shader_compiler.h"
+#include "samples/meshlet/meshlet_builder.h"
 #include "samples/register_samples.h"
+#include "utils/camera.h"
+#include "utils/mesh_loader.h"
 
 #include <Windows.h>
 #include <objbase.h>
@@ -117,12 +120,14 @@ void RunUnitTests() {
     {
         SampleRegistry registry;
         RegisterAllSamples(registry);
-        GFX_EXPECT(registry.Entries().size() >= 2);
+        GFX_EXPECT(registry.Entries().size() >= 3);
         GFX_EXPECT(registry.Find("clear_color") != nullptr);
         GFX_EXPECT(registry.Find("hello_triangle") != nullptr);
+        GFX_EXPECT(registry.Find("meshlet") != nullptr);
         GFX_EXPECT(registry.Find("does_not_exist") == nullptr);
         GFX_EXPECT(registry.Create("clear_color") != nullptr);
         GFX_EXPECT(registry.Create("hello_triangle") != nullptr);
+        GFX_EXPECT(registry.Create("meshlet") != nullptr);
 
         SampleEntry dup{};
         dup.info.id = "clear_color";
@@ -159,6 +164,48 @@ void RunUnitTests() {
         GFX_EXPECT(gStats.distinctRgbCount == 3);
     }
 
+    // 7. Procedural Icosphere + MeshletBuilder validation
+    {
+        const MeshData ico = MeshLoader::GenerateIcosphere(3);
+        GFX_EXPECT(ico.indices.size() == 1280u * 3u);
+        GFX_EXPECT(ico.boundsRadius == 1.0f);
+        for (uint32_t idx : ico.indices) {
+            GFX_EXPECT(idx < ico.vertices.size());
+        }
+
+        const MeshletBuildResult built = MeshletBuilder::Build(ico);
+        GFX_EXPECT(!built.meshlets.empty());
+        GFX_EXPECT(built.totalTriangles == 1280u);
+        GFX_EXPECT(built.bounds.size() == built.meshlets.size());
+
+        uint32_t summedTris = 0;
+        for (size_t i = 0; i < built.meshlets.size(); ++i) {
+            const GpuMeshlet& m = built.meshlets[i];
+            GFX_EXPECT(m.vertexCount > 0 && m.vertexCount <= kMaxMeshletVertices);
+            GFX_EXPECT(m.triangleCount > 0 && m.triangleCount <= kMaxMeshletTriangles);
+            GFX_EXPECT(built.bounds[i].radius > 0.0f);
+            summedTris += m.triangleCount;
+        }
+        GFX_EXPECT(summedTris == built.totalTriangles);
+    }
+
+    // 8. OrbitFlyCamera frustum extraction & sphere test
+    {
+        OrbitFlyCamera cam;
+        cam.FrameBounds({ 0.0f, 0.0f, 0.0f }, 1.0f);
+        const FrustumData frustum = cam.ExtractFrustum();
+        GFX_EXPECT(OrbitFlyCamera::IsSphereInFrustum(frustum, { 0.0f, 0.0f, 0.0f }, 1.0f));
+        GFX_EXPECT(!OrbitFlyCamera::IsSphereInFrustum(frustum, { 500.0f, 0.0f, 0.0f }, 1.0f));
+        const DirectX::XMFLOAT3 pos = cam.Position();
+        const DirectX::XMFLOAT3 fwd = cam.Forward();
+        const DirectX::XMFLOAT3 behind{
+            pos.x - fwd.x * 20.0f,
+            pos.y - fwd.y * 20.0f,
+            pos.z - fwd.z * 20.0f,
+        };
+        GFX_EXPECT(!OrbitFlyCamera::IsSphereInFrustum(frustum, behind, 0.5f));
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -177,6 +224,11 @@ void RunShaderTests() {
     const ShaderTarget kTargets[] = {
         { "hello_triangle/hello_triangle.hlsl", "VSMain", "vs_6_0" },
         { "hello_triangle/hello_triangle.hlsl", "PSMain", "ps_6_0" },
+        { "meshlet/meshlet.hlsl", "ASMain", "as_6_5" },
+        { "meshlet/meshlet.hlsl", "MSMain", "ms_6_5" },
+        { "meshlet/meshlet.hlsl", "PSMain", "ps_6_5" },
+        { "meshlet/frustum_lines.hlsl", "VSMain", "vs_6_0" },
+        { "meshlet/frustum_lines.hlsl", "PSMain", "ps_6_0" },
     };
 
     for (const auto& target : kTargets) {
