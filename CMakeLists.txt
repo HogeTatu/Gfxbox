@@ -1,0 +1,164 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(Gfxbox LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+include(cmake/Dependencies.cmake)
+include(cmake/Shaders.cmake)
+
+add_library(gfxbox_core STATIC
+    src/core/d3d12_diagnostics.h
+    src/core/d3d12_diagnostics.cpp
+    src/core/frame_timer.h
+    src/core/gfx_context.h
+    src/core/gfx_context.cpp
+    src/core/imgui_layer.h
+    src/core/imgui_layer.cpp
+    src/core/sample.h
+    src/core/screen_capture.h
+    src/core/screen_capture.cpp
+    src/core/shader_compiler.h
+    src/core/shader_compiler.cpp
+    src/core/window.h
+    src/core/window.cpp
+
+    src/app/app.h
+    src/app/app.cpp
+    src/app/boot_menu.h
+    src/app/boot_menu.cpp
+    src/app/cli_options.h
+    src/app/cli_options.cpp
+    src/app/sample_registry.h
+    src/app/sample_registry.cpp
+
+    src/samples/register_samples.h
+    src/samples/register_samples.cpp
+    src/samples/clear_color/clear_color_sample.h
+    src/samples/clear_color/clear_color_sample.cpp
+    src/samples/hello_triangle/hello_triangle_sample.h
+    src/samples/hello_triangle/hello_triangle_sample.cpp
+)
+
+target_include_directories(gfxbox_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_compile_definitions(gfxbox_core PUBLIC
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    GFXBOX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+if(MSVC)
+    target_compile_options(gfxbox_core PRIVATE
+        /W4
+        /permissive-
+        /utf-8
+        /EHsc
+    )
+endif()
+
+target_link_libraries(gfxbox_core PUBLIC
+    imgui
+    d3d12
+    dxgi
+    dxguid
+    dxcompiler
+    windowscodecs
+    ole32
+    user32
+)
+
+# Register HLSL shaders for build-time validation and runtime staging
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/hello_triangle/hello_triangle.hlsl"
+    DEST_REL "hello_triangle/hello_triangle.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/hello_triangle/hello_triangle.hlsl"
+    DEST_REL "hello_triangle/hello_triangle.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+
+add_executable(gfxbox
+    src/main.cpp
+)
+target_link_libraries(gfxbox PRIVATE gfxbox_core)
+if(MSVC)
+    target_compile_options(gfxbox PRIVATE /W4 /permissive- /utf-8 /EHsc)
+endif()
+add_dependencies(gfxbox gfxbox_shaders)
+gfxbox_copy_dxc_runtime(gfxbox)
+set_target_properties(gfxbox PROPERTIES
+    VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+enable_testing()
+
+add_executable(gfxbox_tests
+    tests/test_main.cpp
+)
+target_link_libraries(gfxbox_tests PRIVATE gfxbox_core)
+if(MSVC)
+    target_compile_options(gfxbox_tests PRIVATE /W4 /permissive- /utf-8 /EHsc)
+endif()
+add_dependencies(gfxbox_tests gfxbox_shaders)
+gfxbox_copy_dxc_runtime(gfxbox_tests)
+
+# --- Automated Test Suite ---
+add_test(NAME unit.core_and_cli COMMAND gfxbox_tests --suite unit)
+add_test(NAME shader.compile_all COMMAND gfxbox_tests --suite shaders)
+
+add_test(NAME cli.help COMMAND gfxbox --help)
+set_tests_properties(cli.help PROPERTIES PASS_REGULAR_EXPRESSION "--sample")
+
+add_test(NAME cli.list COMMAND gfxbox --list)
+set_tests_properties(cli.list PROPERTIES PASS_REGULAR_EXPRESSION "clear_color")
+
+add_test(NAME cli.list_hello_triangle COMMAND gfxbox --list)
+set_tests_properties(cli.list_hello_triangle PROPERTIES PASS_REGULAR_EXPRESSION "hello_triangle")
+
+add_test(NAME cli.invalid_sample COMMAND gfxbox --sample does_not_exist)
+set_tests_properties(cli.invalid_sample PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli.invalid_flag COMMAND gfxbox --unknown-option)
+set_tests_properties(cli.invalid_flag PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME smoke.boot_menu COMMAND gfxbox --frames 5 --strict-d3d12)
+
+function(gfxbox_add_sample_smoke_test)
+    cmake_parse_arguments(ARG "" "ID;EXPECT_NON_UNIFORM" "" ${ARGN})
+    if(NOT ARG_ID)
+        message(FATAL_ERROR "gfxbox_add_sample_smoke_test requires ID")
+    endif()
+    if(NOT DEFINED ARG_EXPECT_NON_UNIFORM)
+        set(ARG_EXPECT_NON_UNIFORM OFF)
+    endif()
+
+    set(_png_path "${CMAKE_BINARY_DIR}/artifacts/test_${ARG_ID}.png")
+    add_test(
+        NAME "smoke.${ARG_ID}"
+        COMMAND "${CMAKE_COMMAND}"
+            -DGFXBOX_EXE=$<TARGET_FILE:gfxbox>
+            -DTESTS_EXE=$<TARGET_FILE:gfxbox_tests>
+            -DSAMPLE_ID=${ARG_ID}
+            -DSCREENSHOT_PATH=${_png_path}
+            -DEXPECT_NON_UNIFORM=${ARG_EXPECT_NON_UNIFORM}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RunSmokeAndVerify.cmake"
+    )
+endfunction()
+
+gfxbox_add_sample_smoke_test(ID clear_color EXPECT_NON_UNIFORM OFF)
+gfxbox_add_sample_smoke_test(ID hello_triangle EXPECT_NON_UNIFORM ON)
