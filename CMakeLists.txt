@@ -48,6 +48,10 @@ add_library(gfxbox_core STATIC
     src/samples/meshlet/meshlet_builder.cpp
     src/samples/meshlet/meshlet_sample.h
     src/samples/meshlet/meshlet_sample.cpp
+    src/samples/meshlet_lod/cluster_lod_builder.h
+    src/samples/meshlet_lod/cluster_lod_builder.cpp
+    src/samples/meshlet_lod/meshlet_lod_sample.h
+    src/samples/meshlet_lod/meshlet_lod_sample.cpp
 )
 
 # Opt-in utilities for experiments that choose to use them (kept separate from thin core).
@@ -175,6 +179,41 @@ gfxbox_register_shader(
     PROFILE "ps_6_0"
 )
 
+gfxbox_stage_shader_file(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/meshlet_lod_common.hlsli"
+    DEST_REL "meshlet_lod/meshlet_lod_common.hlsli"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/meshlet_lod_cull.hlsl"
+    DEST_REL "meshlet_lod/meshlet_lod_cull.hlsl"
+    ENTRY "CSMain"
+    PROFILE "cs_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/meshlet_lod_render.hlsl"
+    DEST_REL "meshlet_lod/meshlet_lod_render.hlsl"
+    ENTRY "MSMain"
+    PROFILE "ms_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/meshlet_lod_render.hlsl"
+    DEST_REL "meshlet_lod/meshlet_lod_render.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/frustum_lines.hlsl"
+    DEST_REL "meshlet_lod/frustum_lines.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/frustum_lines.hlsl"
+    DEST_REL "meshlet_lod/frustum_lines.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+
 add_executable(gfxbox WIN32
     src/main.cpp
 )
@@ -218,6 +257,9 @@ set_tests_properties(cli.list_hello_triangle PROPERTIES PASS_REGULAR_EXPRESSION 
 add_test(NAME cli.list_meshlet COMMAND gfxbox --list)
 set_tests_properties(cli.list_meshlet PROPERTIES PASS_REGULAR_EXPRESSION "meshlet")
 
+add_test(NAME cli.list_meshlet_lod COMMAND gfxbox --list)
+set_tests_properties(cli.list_meshlet_lod PROPERTIES PASS_REGULAR_EXPRESSION "meshlet_lod")
+
 add_test(NAME cli.invalid_sample COMMAND gfxbox --sample does_not_exist)
 set_tests_properties(cli.invalid_sample PROPERTIES WILL_FAIL TRUE)
 
@@ -251,3 +293,4 @@ endfunction()
 gfxbox_add_sample_smoke_test(ID clear_color EXPECT_NON_UNIFORM OFF)
 gfxbox_add_sample_smoke_test(ID hello_triangle EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID meshlet EXPECT_NON_UNIFORM ON)
+gfxbox_add_sample_smoke_test(ID meshlet_lod EXPECT_NON_UNIFORM ON)
