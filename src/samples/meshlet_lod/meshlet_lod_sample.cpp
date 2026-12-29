@@ -65,6 +65,16 @@ struct LodSceneConstantsGpu {
 constexpr UINT64 kLodSceneCbAlignedSize = (sizeof(LodSceneConstantsGpu) + 255ull) & ~255ull;
 constexpr UINT64 kStatsByteSize = 160ull;
 
+struct TraditionalSceneConstantsGpu {
+    XMFLOAT4X4 viewProj;
+    XMFLOAT4X4 world;
+    XMFLOAT4 cameraPos;
+    uint32_t wireframeMode;
+    uint32_t pad[3];
+};
+constexpr UINT64 kTraditionalCbAlignedSize = (sizeof(TraditionalSceneConstantsGpu) + 255ull) & ~255ull;
+static_assert(sizeof(TraditionalSceneConstantsGpu) == 160);
+
 struct FrustumLineConstants {
     XMFLOAT4X4 viewProj;
     XMFLOAT4 lineColor;
@@ -183,10 +193,14 @@ bool MeshletLodSample::OnInit(GfxContext& gfx) {
     RefreshExternalModelList();
 
     if (!CheckMeshShaderSupport(gfx)) {
-        return true;
+        renderPath_ = RenderPath::Traditional;
+    } else {
+        if (!BuildPipelines(gfx)) {
+            return false;
+        }
     }
 
-    if (!BuildPipelines(gfx)) {
+    if (!BuildTraditionalPipelines(gfx)) {
         return false;
     }
     if (!BuildFrustumLinePipeline(gfx)) {
@@ -199,8 +213,7 @@ bool MeshletLodSample::OnInit(GfxContext& gfx) {
         return false;
     }
 
-    cullGpuTimer_.Initialize(gfx.Device(), gfx.CommandQueue(), GfxContext::kBackBufferCount);
-    renderGpuTimer_.Initialize(gfx.Device(), gfx.CommandQueue(), GfxContext::kBackBufferCount);
+    gpuProfiler_.Initialize(gfx.Device(), gfx.CommandQueue(), GfxContext::kBackBufferCount, 2);
 
     if (!LoadProceduralIcosphere(gfx, static_cast<uint32_t>(icosphereSubdiv_), true)) {
         return false;
@@ -211,10 +224,10 @@ bool MeshletLodSample::OnInit(GfxContext& gfx) {
 }
 
 void MeshletLodSample::OnShutdown(GfxContext& /*gfx*/) {
-    cullGpuTimer_.Shutdown();
-    renderGpuTimer_.Shutdown();
+    gpuProfiler_.Shutdown();
 
     for (auto& cb : sceneConstantBuffers_) cb.Reset();
+    for (auto& cb : traditionalConstantBuffers_) cb.Reset();
     for (auto& rb : statsReadbackBuffers_) rb.Reset();
     for (auto& vb : lineVertexBuffers_) vb.Reset();
 
@@ -228,6 +241,7 @@ void MeshletLodSample::OnShutdown(GfxContext& /*gfx*/) {
     meshletVertexBuffer_.Reset();
     cullDataBuffer_.Reset();
     clusterBuffer_.Reset();
+    indexBuffer_.Reset();
     vertexBuffer_.Reset();
 
     depthBuffer_.Reset();
@@ -235,6 +249,9 @@ void MeshletLodSample::OnShutdown(GfxContext& /*gfx*/) {
 
     linePso_.Reset();
     lineRootSig_.Reset();
+    traditionalWireframePso_.Reset();
+    traditionalSolidPso_.Reset();
+    traditionalRootSig_.Reset();
     commandSignature_.Reset();
     meshWireframePso_.Reset();
     meshSolidPso_.Reset();
@@ -467,6 +484,107 @@ bool MeshletLodSample::BuildPipelines(GfxContext& gfx) {
     return true;
 }
 
+bool MeshletLodSample::BuildTraditionalPipelines(GfxContext& gfx) {
+    ShaderCompiler compiler;
+
+    ShaderCompileDesc vsDesc{};
+    vsDesc.sourcePath = "utils/traditional_mesh.hlsl";
+    vsDesc.entryPoint = "VSMain";
+    vsDesc.targetProfile = "vs_6_0";
+    const ShaderCompileResult vsRes = compiler.CompileFromFile(vsDesc);
+    if (!vsRes.success) {
+        shaderError_ = vsRes.errorMessage;
+        return false;
+    }
+
+    ShaderCompileDesc psDesc{};
+    psDesc.sourcePath = "utils/traditional_mesh.hlsl";
+    psDesc.entryPoint = "PSMain";
+    psDesc.targetProfile = "ps_6_0";
+    const ShaderCompileResult psRes = compiler.CompileFromFile(psDesc);
+    if (!psRes.success) {
+        shaderError_ = psRes.errorMessage;
+        return false;
+    }
+
+    D3D12_ROOT_PARAMETER rootParam{};
+    rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParam.Descriptor.ShaderRegister = 0;
+    rootParam.Descriptor.RegisterSpace = 0;
+    rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = 1;
+    rsDesc.pParameters = &rootParam;
+    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ComPtr<ID3DBlob> sigBlob;
+    ComPtr<ID3DBlob> errBlob;
+    if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)) || !sigBlob) {
+        shaderError_ = "D3D12SerializeRootSignature failed (Traditional).";
+        return false;
+    }
+
+    ComPtr<ID3D12RootSignature> newRootSig;
+    if (FAILED(gfx.Device()->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+            IID_PPV_ARGS(&newRootSig)))) {
+        shaderError_ = "CreateRootSignature failed (Traditional).";
+        return false;
+    }
+
+    const D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+
+    auto makePso = [&](D3D12_FILL_MODE fillMode, D3D12_CULL_MODE cullMode) {
+        D3D12_RASTERIZER_DESC rast{};
+        rast.FillMode = fillMode;
+        rast.CullMode = cullMode;
+        rast.FrontCounterClockwise = TRUE;
+        rast.DepthClipEnable = TRUE;
+
+        D3D12_BLEND_DESC blend{};
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+        D3D12_DEPTH_STENCIL_DESC ds{};
+        ds.DepthEnable = TRUE;
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = newRootSig.Get();
+        psoDesc.VS = { vsRes.bytecode->GetBufferPointer(), vsRes.bytecode->GetBufferSize() };
+        psoDesc.PS = { psRes.bytecode->GetBufferPointer(), psRes.bytecode->GetBufferSize() };
+        psoDesc.BlendState = blend;
+        psoDesc.SampleMask = UINT_MAX;
+        psoDesc.RasterizerState = rast;
+        psoDesc.DepthStencilState = ds;
+        psoDesc.InputLayout = { inputLayout, _countof(inputLayout) };
+        psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        psoDesc.NumRenderTargets = 1;
+        psoDesc.RTVFormats[0] = gfx.BackBufferFormat();
+        psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        psoDesc.SampleDesc.Count = 1;
+
+        ComPtr<ID3D12PipelineState> pso;
+        gfx.Device()->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+        return pso;
+    };
+
+    ComPtr<ID3D12PipelineState> newSolidPso = makePso(D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK);
+    ComPtr<ID3D12PipelineState> newWirePso = makePso(D3D12_FILL_MODE_WIREFRAME, D3D12_CULL_MODE_NONE);
+    if (!newSolidPso || !newWirePso) {
+        shaderError_ = "CreateGraphicsPipelineState failed (Traditional).";
+        return false;
+    }
+
+    traditionalRootSig_ = std::move(newRootSig);
+    traditionalSolidPso_ = std::move(newSolidPso);
+    traditionalWireframePso_ = std::move(newWirePso);
+    return true;
+}
+
 bool MeshletLodSample::BuildFrustumLinePipeline(GfxContext& gfx) {
     ShaderCompiler compiler;
 
@@ -619,6 +737,9 @@ bool MeshletLodSample::CreateFrameAndStatsResources(GfxContext& gfx) {
     D3D12_RESOURCE_DESC cbDesc = baseDesc;
     cbDesc.Width = kLodSceneCbAlignedSize;
 
+    D3D12_RESOURCE_DESC tradCbDesc = baseDesc;
+    tradCbDesc.Width = kTraditionalCbAlignedSize;
+
     D3D12_RESOURCE_DESC lineVbDesc = baseDesc;
     lineVbDesc.Width = kFrustumLineVertexCount * sizeof(XMFLOAT3);
 
@@ -630,6 +751,12 @@ bool MeshletLodSample::CreateFrameAndStatsResources(GfxContext& gfx) {
                 &uploadHeap, D3D12_HEAP_FLAG_NONE, &cbDesc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                 IID_PPV_ARGS(&sceneConstantBuffers_[i])))) {
+            return false;
+        }
+        if (FAILED(gfx.Device()->CreateCommittedResource(
+                &uploadHeap, D3D12_HEAP_FLAG_NONE, &tradCbDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                IID_PPV_ARGS(&traditionalConstantBuffers_[i])))) {
             return false;
         }
         if (FAILED(gfx.Device()->CreateCommittedResource(
@@ -822,8 +949,8 @@ bool MeshletLodSample::LoadExternalModel(
 }
 
 bool MeshletLodSample::UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodData& data) {
-    if (data.vertices.empty() || data.clusters.empty() || data.cullData.empty() ||
-        data.meshletVertices.empty() || data.packedTriangles.empty()) {
+    if (data.vertices.empty() || data.indices.empty() || data.clusters.empty() ||
+        data.cullData.empty() || data.meshletVertices.empty() || data.packedTriangles.empty()) {
         return false;
     }
 
@@ -831,7 +958,12 @@ bool MeshletLodSample::UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodDa
 
     if (!CreateDefaultBufferWithUpload(gfx, data.vertices.data(),
             data.vertices.size() * sizeof(LodGpuVertex),
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, vertexBuffer_)) {
+            D3D12_RESOURCE_STATE_GENERIC_READ, vertexBuffer_)) {
+        return false;
+    }
+    if (!CreateDefaultBufferWithUpload(gfx, data.indices.data(),
+            data.indices.size() * sizeof(uint32_t),
+            D3D12_RESOURCE_STATE_GENERIC_READ, indexBuffer_)) {
         return false;
     }
     if (!CreateDefaultBufferWithUpload(gfx, data.clusters.data(),
@@ -880,6 +1012,7 @@ bool MeshletLodSample::UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodDa
     visibleClustersState_ = D3D12_RESOURCE_STATE_COMMON;
 
     originalTriangles_ = data.originalTriangleCount;
+    originalIndexCount_ = static_cast<uint32_t>(data.indices.size());
     totalVertices_ = static_cast<uint32_t>(data.vertices.size());
     totalClusters_ = static_cast<uint32_t>(data.clusters.size());
     maxLodLevel_ = data.maxLodLevel;
@@ -895,6 +1028,10 @@ bool MeshletLodSample::UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodDa
     statsBackfaceCulled_ = 0;
     statsLodClusters_.fill(0);
     statsLodTriangles_.fill(0);
+
+    gpuProfiler_.ResetHistory();
+    abBenchmark_.ClearSnapshots();
+    liveSnapshot_ = {};
     return true;
 }
 
@@ -907,6 +1044,69 @@ void MeshletLodSample::RefreshExternalModelList() {
     }
 }
 
+void MeshletLodSample::SetRenderPath(RenderPath path) {
+    if (path == RenderPath::ClusterLod && !meshShaderSupported_) {
+        return;
+    }
+    if (path == renderPath_) {
+        return;
+    }
+
+    if (liveSnapshot_.valid) {
+        if (renderPath_ == RenderPath::ClusterLod) {
+            abBenchmark_.snapshotA = liveSnapshot_;
+        } else {
+            abBenchmark_.snapshotB = liveSnapshot_;
+        }
+    }
+
+    renderPath_ = path;
+    gpuProfiler_.ResetHistory();
+    statsRecorded_.fill(false);
+    liveSnapshot_ = {};
+}
+
+GpuPathSnapshot MeshletLodSample::BuildLiveSnapshot() const {
+    const GpuPassMetrics& m0 = gpuProfiler_.Metrics(0);
+    const GpuPassMetrics& m1 = gpuProfiler_.Metrics(1);
+
+    GpuPathSnapshot s{};
+    s.cameraHash = ComputeCameraPoseHash(camera_.Position(), camera_.Forward());
+
+    if (renderPath_ == RenderPath::ClusterLod) {
+        s.valid = m1.valid;
+        s.gpuLastMs = m0.lastMs + m1.lastMs;
+        s.gpuSubPass0Ms = m0.avgMs;
+        s.gpuSubPass1Ms = m1.avgMs;
+        s.gpuTotalMs = m0.avgMs + m1.avgMs;
+        s.csInvocations = m0.csInvocations;
+        s.cInvocations = m1.cInvocations;
+        s.cPrimitives = m1.cPrimitives;
+        s.msInvocations = m1.msInvocations;
+        s.psInvocations = m1.psInvocations;
+        if (gpuProfiler_.IsMeshShaderStatsSupported()) {
+            s.emittedPrimitives = m1.msPrimitives;
+            s.emittedFromShaderFallback = false;
+        } else {
+            s.emittedPrimitives = statsVisibleTriangles_;
+            s.emittedFromShaderFallback = true;
+        }
+    } else {
+        s.valid = m1.valid;
+        s.gpuLastMs = m1.lastMs;
+        s.gpuSubPass0Ms = 0.0;
+        s.gpuSubPass1Ms = m1.avgMs;
+        s.gpuTotalMs = m1.avgMs;
+        s.cInvocations = m1.cInvocations;
+        s.cPrimitives = m1.cPrimitives;
+        s.vsInvocations = m1.vsInvocations;
+        s.psInvocations = m1.psInvocations;
+        s.emittedPrimitives = m1.iaPrimitives;
+        s.emittedFromShaderFallback = false;
+    }
+    return s;
+}
+
 void MeshletLodSample::SnapFrozenCamera() {
     frozenCameraPos_ = camera_.Position();
     frozenCotHalfFovY_ = 1.0f / std::tan(camera_.FovYRadians() * 0.5f);
@@ -915,9 +1115,6 @@ void MeshletLodSample::SnapFrozenCamera() {
 }
 
 void MeshletLodSample::OnResize(GfxContext& gfx, uint32_t width, uint32_t height) {
-    if (!meshShaderSupported_) {
-        return;
-    }
     CreateDepthResources(gfx, width, height);
     if (height > 0) {
         camera_.SetAspectRatio(static_cast<float>(width) / static_cast<float>(height));
@@ -925,13 +1122,13 @@ void MeshletLodSample::OnResize(GfxContext& gfx, uint32_t width, uint32_t height
 }
 
 void MeshletLodSample::OnUpdate(const FrameContext& frame) {
-    if (!meshShaderSupported_) {
-        return;
+    if (!abBenchmark_.IsRunning()) {
+        camera_.UpdateFromImGui(frame.deltaSeconds, frame.width, frame.height);
     }
 
-    camera_.UpdateFromImGui(frame.deltaSeconds, frame.width, frame.height);
-
-    if (ImGui::GetCurrentContext() != nullptr && !ImGui::GetIO().WantCaptureKeyboard) {
+    if (renderPath_ == RenderPath::ClusterLod &&
+        ImGui::GetCurrentContext() != nullptr &&
+        !ImGui::GetIO().WantCaptureKeyboard) {
         if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
             freezeLodCamera_ = !freezeLodCamera_;
             if (freezeLodCamera_) {
@@ -942,15 +1139,12 @@ void MeshletLodSample::OnUpdate(const FrameContext& frame) {
 }
 
 void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
-    if (!meshShaderSupported_) {
-        constexpr float kUnsupportedClear[4] = { 0.14f, 0.09f, 0.09f, 1.0f };
-        frame.cmdList->ClearRenderTargetView(frame.backBufferRtv, kUnsupportedClear, 0, nullptr);
-        return;
-    }
-
     const uint32_t fi = frame.frameIndex % GfxContext::kBackBufferCount;
 
-    // 1. Read completed GPU culling + LOD breakdown stats from previous slot submission.
+    // 1. Resolve completed GPU profiler timestamp & pipeline statistics (zero CPU stall).
+    gpuProfiler_.ResolveCompletedFrame(fi);
+
+    // 2. Read completed GPU culling + LOD breakdown stats from previous slot submission.
     if (statsRecorded_[fi] && statsReadbackBuffers_[fi]) {
         const D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(kStatsByteSize) };
         void* mapped = nullptr;
@@ -970,101 +1164,120 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
         }
     }
 
-    // 2. Update LodSceneCB.
+    liveSnapshot_ = BuildLiveSnapshot();
+    if (abBenchmark_.IsRunning()) {
+        bool pathChanged = false;
+        const uint32_t nextPath = abBenchmark_.Tick(
+            static_cast<uint32_t>(renderPath_), liveSnapshot_, gpuProfiler_, pathChanged);
+        if (pathChanged) {
+            renderPath_ = static_cast<RenderPath>(nextPath);
+            statsRecorded_.fill(false);
+            liveSnapshot_ = {};
+        }
+    } else if (liveSnapshot_.valid) {
+        if (renderPath_ == RenderPath::ClusterLod) {
+            abBenchmark_.snapshotA = liveSnapshot_;
+        } else {
+            abBenchmark_.snapshotB = liveSnapshot_;
+        }
+    }
+
     const XMMATRIX viewProj = camera_.ViewProjectionMatrix();
     const XMMATRIX world = XMMatrixIdentity();
     const XMFLOAT3 camPos = camera_.Position();
-    const XMFLOAT3 evalCamPos = freezeLodCamera_ ? frozenCameraPos_ : camPos;
-    const FrustumData evalFrustum = freezeLodCamera_ ? frozenFrustum_ : camera_.ExtractFrustum();
-    const float evalCotHalfFovY = freezeLodCamera_
-        ? frozenCotHalfFovY_
-        : (1.0f / std::tan(camera_.FovYRadians() * 0.5f));
-    const float evalNearZ = freezeLodCamera_ ? frozenNearZ_ : camera_.NearZ();
 
-    {
-        LodSceneConstantsGpu cb{};
-        XMStoreFloat4x4(&cb.viewProj, viewProj);
-        XMStoreFloat4x4(&cb.world, world);
-        cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
-        cb.cullCameraPos = { evalCamPos.x, evalCamPos.y, evalCamPos.z, 1.0f };
-        for (size_t p = 0; p < 6; ++p) {
-            cb.cullFrustumPlanes[p] = evalFrustum.planes[p];
+    if (renderPath_ == RenderPath::ClusterLod && meshShaderSupported_) {
+        const XMFLOAT3 evalCamPos = freezeLodCamera_ ? frozenCameraPos_ : camPos;
+        const FrustumData evalFrustum = freezeLodCamera_ ? frozenFrustum_ : camera_.ExtractFrustum();
+        const float evalCotHalfFovY = freezeLodCamera_
+            ? frozenCotHalfFovY_
+            : (1.0f / std::tan(camera_.FovYRadians() * 0.5f));
+        const float evalNearZ = freezeLodCamera_ ? frozenNearZ_ : camera_.NearZ();
+
+        {
+            LodSceneConstantsGpu cb{};
+            XMStoreFloat4x4(&cb.viewProj, viewProj);
+            XMStoreFloat4x4(&cb.world, world);
+            cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
+            cb.cullCameraPos = { evalCamPos.x, evalCamPos.y, evalCamPos.z, 1.0f };
+            for (size_t p = 0; p < 6; ++p) {
+                cb.cullFrustumPlanes[p] = evalFrustum.planes[p];
+            }
+            cb.cotHalfFovY = evalCotHalfFovY;
+            cb.nearZ = evalNearZ;
+            cb.screenHeight = static_cast<float>(std::max<uint32_t>(1, frame.height));
+            cb.errorThresholdPx = errorThresholdPx_;
+            cb.totalClusterCount = totalClusters_;
+            cb.maxLodLevel = maxLodLevel_;
+            cb.forceLodLevel = forceLodEnabled_ ? forcedLodLevel_ : -1;
+            cb.vizMode = static_cast<uint32_t>(vizMode_);
+            cb.enableFrustumCull = enableFrustumCull_ ? 1u : 0u;
+            cb.enableBackfaceCull = enableBackfaceCull_ ? 1u : 0u;
+            cb.wireframeColorMode = static_cast<uint32_t>(wireframeColorMode_);
+            cb.maxVisibleClusters = totalClusters_;
+
+            void* mapped = nullptr;
+            const D3D12_RANGE emptyRead{ 0, 0 };
+            if (SUCCEEDED(sceneConstantBuffers_[fi]->Map(0, &emptyRead, &mapped)) && mapped) {
+                std::memcpy(mapped, &cb, sizeof(cb));
+                sceneConstantBuffers_[fi]->Unmap(0, nullptr);
+            }
         }
-        cb.cotHalfFovY = evalCotHalfFovY;
-        cb.nearZ = evalNearZ;
-        cb.screenHeight = static_cast<float>(std::max<uint32_t>(1, frame.height));
-        cb.errorThresholdPx = errorThresholdPx_;
-        cb.totalClusterCount = totalClusters_;
-        cb.maxLodLevel = maxLodLevel_;
-        cb.forceLodLevel = forceLodEnabled_ ? forcedLodLevel_ : -1;
-        cb.vizMode = static_cast<uint32_t>(vizMode_);
-        cb.enableFrustumCull = enableFrustumCull_ ? 1u : 0u;
-        cb.enableBackfaceCull = enableBackfaceCull_ ? 1u : 0u;
-        cb.wireframeColorMode = static_cast<uint32_t>(wireframeColorMode_);
-        cb.maxVisibleClusters = totalClusters_;
 
-        void* mapped = nullptr;
-        const D3D12_RANGE emptyRead{ 0, 0 };
-        if (SUCCEEDED(sceneConstantBuffers_[fi]->Map(0, &emptyRead, &mapped)) && mapped) {
-            std::memcpy(mapped, &cb, sizeof(cb));
-            sceneConstantBuffers_[fi]->Unmap(0, nullptr);
+        auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES target) {
+            if (state == target) {
+                return;
+            }
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = state;
+            b.Transition.StateAfter = target;
+            frame.cmdList->ResourceBarrier(1, &b);
+            state = target;
+        };
+
+        transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_COPY_DEST);
+        transition(statsBuffer_.Get(), statsBufferState_, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        frame.cmdList->CopyBufferRegion(indirectArgsBuffer_.Get(), 0, indirectResetUploadBuffer_.Get(), 0, 16);
+        frame.cmdList->CopyBufferRegion(statsBuffer_.Get(), 0, statsZeroUploadBuffer_.Get(), 0, kStatsByteSize);
+
+        transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(statsBuffer_.Get(), statsBufferState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (visibleClustersBuffer_) {
+            transition(visibleClustersBuffer_.Get(), visibleClustersState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-    }
 
-    // 3. Reset indirect args & stats buffers, then run Compute LOD Cut + Culling.
-    auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES target) {
-        if (state == target) {
-            return;
+        if (totalClusters_ > 0 && visibleClustersBuffer_) {
+            gpuProfiler_.BeginPass(frame.cmdList, fi, 0);
+
+            frame.cmdList->SetComputeRootSignature(cullRootSig_.Get());
+            frame.cmdList->SetPipelineState(cullPso_.Get());
+            frame.cmdList->SetComputeRootConstantBufferView(0, sceneConstantBuffers_[fi]->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootShaderResourceView(1, clusterBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootShaderResourceView(2, cullDataBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootUnorderedAccessView(3, visibleClustersBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootUnorderedAccessView(4, indirectArgsBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootUnorderedAccessView(5, statsBuffer_->GetGPUVirtualAddress());
+
+            const UINT csGroups = (totalClusters_ + 63u) / 64u;
+            frame.cmdList->Dispatch(csGroups, 1, 1);
+
+            gpuProfiler_.EndPass(frame.cmdList, fi, 0);
         }
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = state;
-        b.Transition.StateAfter = target;
-        frame.cmdList->ResourceBarrier(1, &b);
-        state = target;
-    };
 
-    transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_COPY_DEST);
-    transition(statsBuffer_.Get(), statsBufferState_, D3D12_RESOURCE_STATE_COPY_DEST);
-
-    frame.cmdList->CopyBufferRegion(indirectArgsBuffer_.Get(), 0, indirectResetUploadBuffer_.Get(), 0, 16);
-    frame.cmdList->CopyBufferRegion(statsBuffer_.Get(), 0, statsZeroUploadBuffer_.Get(), 0, kStatsByteSize);
-
-    transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    transition(statsBuffer_.Get(), statsBufferState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (visibleClustersBuffer_) {
-        transition(visibleClustersBuffer_.Get(), visibleClustersState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if (visibleClustersBuffer_) {
+            transition(visibleClustersBuffer_.Get(), visibleClustersState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        transition(statsBuffer_.Get(), statsBufferState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        frame.cmdList->CopyBufferRegion(statsReadbackBuffers_[fi].Get(), 0, statsBuffer_.Get(), 0, kStatsByteSize);
+        statsRecorded_[fi] = true;
     }
 
-    if (totalClusters_ > 0 && visibleClustersBuffer_) {
-        cullGpuTimer_.BeginPass(frame.cmdList, fi);
-
-        frame.cmdList->SetComputeRootSignature(cullRootSig_.Get());
-        frame.cmdList->SetPipelineState(cullPso_.Get());
-        frame.cmdList->SetComputeRootConstantBufferView(0, sceneConstantBuffers_[fi]->GetGPUVirtualAddress());
-        frame.cmdList->SetComputeRootShaderResourceView(1, clusterBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetComputeRootShaderResourceView(2, cullDataBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetComputeRootUnorderedAccessView(3, visibleClustersBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetComputeRootUnorderedAccessView(4, indirectArgsBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetComputeRootUnorderedAccessView(5, statsBuffer_->GetGPUVirtualAddress());
-
-        const UINT csGroups = (totalClusters_ + 63u) / 64u;
-        frame.cmdList->Dispatch(csGroups, 1, 1);
-
-        cullGpuTimer_.EndPass(frame.cmdList, fi);
-    }
-
-    transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    if (visibleClustersBuffer_) {
-        transition(visibleClustersBuffer_.Get(), visibleClustersState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-    transition(statsBuffer_.Get(), statsBufferState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    frame.cmdList->CopyBufferRegion(statsReadbackBuffers_[fi].Get(), 0, statsBuffer_.Get(), 0, kStatsByteSize);
-    statsRecorded_[fi] = true;
-
-    // 4. ExecuteIndirect(DISPATCH_MESH) rendering pass.
+    // Render pass (shared Clear -> Viewport/RTV/DSV -> Pass 1 Render)
     constexpr float kClearColor[4] = { 0.08f, 0.09f, 0.12f, 1.0f };
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
 
@@ -1084,36 +1297,77 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
     frame.cmdList->RSSetScissorRects(1, &scissor);
     frame.cmdList->OMSetRenderTargets(1, &frame.backBufferRtv, FALSE, &dsv);
 
-    if (totalClusters_ > 0 && visibleClustersBuffer_ && commandSignature_) {
-        renderGpuTimer_.BeginPass(frame.cmdList, fi);
+    if (renderPath_ == RenderPath::ClusterLod && meshShaderSupported_) {
+        if (totalClusters_ > 0 && visibleClustersBuffer_ && commandSignature_) {
+            gpuProfiler_.BeginPass(frame.cmdList, fi, 1);
+
+            ID3D12PipelineState* pso = (vizMode_ == VizMode::Wireframe)
+                ? meshWireframePso_.Get()
+                : meshSolidPso_.Get();
+            frame.cmdList->SetGraphicsRootSignature(meshRootSig_.Get());
+            frame.cmdList->SetPipelineState(pso);
+
+            frame.cmdList->SetGraphicsRootConstantBufferView(0, sceneConstantBuffers_[fi]->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(1, vertexBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(2, clusterBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(3, meshletVertexBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(4, packedTriangleBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(5, visibleClustersBuffer_->GetGPUVirtualAddress());
+
+            frame.cmdList->ExecuteIndirect(
+                commandSignature_.Get(),
+                1,
+                indirectArgsBuffer_.Get(),
+                0,
+                nullptr,
+                0
+            );
+
+            gpuProfiler_.EndPass(frame.cmdList, fi, 1);
+        }
+    } else if (originalIndexCount_ > 0 && traditionalRootSig_ && traditionalSolidPso_) {
+        TraditionalSceneConstantsGpu cb{};
+        XMStoreFloat4x4(&cb.viewProj, viewProj);
+        XMStoreFloat4x4(&cb.world, world);
+        cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
+        cb.wireframeMode = (vizMode_ == VizMode::Wireframe) ? 1u : 0u;
+
+        void* mapped = nullptr;
+        const D3D12_RANGE emptyRead{ 0, 0 };
+        if (SUCCEEDED(traditionalConstantBuffers_[fi]->Map(0, &emptyRead, &mapped)) && mapped) {
+            std::memcpy(mapped, &cb, sizeof(cb));
+            traditionalConstantBuffers_[fi]->Unmap(0, nullptr);
+        }
 
         ID3D12PipelineState* pso = (vizMode_ == VizMode::Wireframe)
-            ? meshWireframePso_.Get()
-            : meshSolidPso_.Get();
-        frame.cmdList->SetGraphicsRootSignature(meshRootSig_.Get());
+            ? traditionalWireframePso_.Get()
+            : traditionalSolidPso_.Get();
+
+        D3D12_VERTEX_BUFFER_VIEW vbv{};
+        vbv.BufferLocation = vertexBuffer_->GetGPUVirtualAddress();
+        vbv.SizeInBytes = totalVertices_ * sizeof(LodGpuVertex);
+        vbv.StrideInBytes = sizeof(LodGpuVertex);
+
+        D3D12_INDEX_BUFFER_VIEW ibv{};
+        ibv.BufferLocation = indexBuffer_->GetGPUVirtualAddress();
+        ibv.SizeInBytes = originalIndexCount_ * sizeof(uint32_t);
+        ibv.Format = DXGI_FORMAT_R32_UINT;
+
+        frame.cmdList->SetGraphicsRootSignature(traditionalRootSig_.Get());
         frame.cmdList->SetPipelineState(pso);
+        frame.cmdList->SetGraphicsRootConstantBufferView(0, traditionalConstantBuffers_[fi]->GetGPUVirtualAddress());
+        frame.cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        frame.cmdList->IASetVertexBuffers(0, 1, &vbv);
+        frame.cmdList->IASetIndexBuffer(&ibv);
 
-        frame.cmdList->SetGraphicsRootConstantBufferView(0, sceneConstantBuffers_[fi]->GetGPUVirtualAddress());
-        frame.cmdList->SetGraphicsRootShaderResourceView(1, vertexBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetGraphicsRootShaderResourceView(2, clusterBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetGraphicsRootShaderResourceView(3, meshletVertexBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetGraphicsRootShaderResourceView(4, packedTriangleBuffer_->GetGPUVirtualAddress());
-        frame.cmdList->SetGraphicsRootShaderResourceView(5, visibleClustersBuffer_->GetGPUVirtualAddress());
-
-        frame.cmdList->ExecuteIndirect(
-            commandSignature_.Get(),
-            1,
-            indirectArgsBuffer_.Get(),
-            0,
-            nullptr,
-            0
-        );
-
-        renderGpuTimer_.EndPass(frame.cmdList, fi);
+        gpuProfiler_.BeginPass(frame.cmdList, fi, 1);
+        frame.cmdList->DrawIndexedInstanced(originalIndexCount_, 1, 0, 0, 0);
+        gpuProfiler_.EndPass(frame.cmdList, fi, 1);
     }
 
-    // 5. Frozen LOD & Culling Camera frustum wireframe overlay.
-    if (freezeLodCamera_ && showFrozenFrustum_ && lineRootSig_ && linePso_) {
+    // 5. Frozen LOD & Culling Camera frustum wireframe overlay (outside profiled geometry pass).
+    if (renderPath_ == RenderPath::ClusterLod && meshShaderSupported_ &&
+        freezeLodCamera_ && showFrozenFrustum_ && lineRootSig_ && linePso_) {
         const auto& c = frozenFrustum_.corners;
         const XMFLOAT3 lineVerts[kFrustumLineVertexCount] = {
             c[0], c[1],  c[1], c[2],  c[2], c[3],  c[3], c[0],
@@ -1162,23 +1416,58 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
     }
 
     if (!meshShaderSupported_) {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.45f, 1.0f));
-        ImGui::TextWrapped("Mesh Shaders are not supported on the active adapter.");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.55f, 0.35f, 1.0f));
+        ImGui::TextWrapped("Mesh Shaders are not supported on the active adapter - running Traditional (VS+IB).");
         ImGui::PopStyleColor();
         ImGui::TextWrapped("%s", supportMessage_.c_str());
-        ImGui::TextDisabled("Use Esc or '< Boot Menu (Esc)' to return.");
-        ImGui::End();
-        return;
+        ImGui::Separator();
+    }
+
+    const bool isTraditional = (renderPath_ == RenderPath::Traditional);
+
+    // 0. Render Path Selector
+    if (ImGui::CollapsingHeader("Render Path", ImGuiTreeNodeFlags_DefaultOpen)) {
+        int pathIdx = static_cast<int>(renderPath_);
+        ImGui::BeginDisabled(!meshShaderSupported_ || abBenchmark_.IsRunning());
+        if (ImGui::RadioButton("Cluster LOD (Mesh Shader)", &pathIdx, 0)) {
+            SetRenderPath(RenderPath::ClusterLod);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(abBenchmark_.IsRunning());
+        if (ImGui::RadioButton("Traditional (VS+IB)", &pathIdx, 1)) {
+            SetRenderPath(RenderPath::Traditional);
+        }
+        ImGui::EndDisabled();
     }
 
     // 1. Visualization
     if (ImGui::CollapsingHeader("Visualization", ImGuiTreeNodeFlags_DefaultOpen)) {
-        int mode = static_cast<int>(vizMode_);
-        const char* modeNames[] = { "Shaded", "LOD Level", "Meshlet ID", "LOD Group", "Wireframe" };
-        if (ImGui::Combo("Mode", &mode, modeNames, _countof(modeNames))) {
-            vizMode_ = static_cast<VizMode>(mode);
+        auto vizRadio = [&](const char* label, VizMode mode, bool clusterOnly) {
+            const bool disabled = isTraditional && clusterOnly;
+            ImGui::BeginDisabled(disabled);
+            int cur = static_cast<int>(vizMode_);
+            if (ImGui::RadioButton(label, &cur, static_cast<int>(mode))) {
+                vizMode_ = mode;
+            }
+            ImGui::EndDisabled();
+        };
+
+        vizRadio("Shaded", VizMode::Shaded, false);
+        ImGui::SameLine();
+        vizRadio("Wireframe", VizMode::Wireframe, false);
+        vizRadio("LOD Level", VizMode::LodLevel, true);
+        ImGui::SameLine();
+        vizRadio("Meshlet ID", VizMode::MeshletId, true);
+        ImGui::SameLine();
+        vizRadio("LOD Group", VizMode::LodGroupId, true);
+
+        if (isTraditional &&
+            (vizMode_ == VizMode::LodLevel || vizMode_ == VizMode::MeshletId || vizMode_ == VizMode::LodGroupId)) {
+            ImGui::TextColored(ImVec4(0.98f, 0.78f, 0.25f, 1.0f),
+                "LOD/Meshlet modes require Cluster LOD -> rendering as Shaded.");
         }
-        if (vizMode_ == VizMode::Wireframe) {
+        if (!isTraditional && vizMode_ == VizMode::Wireframe) {
             const char* wireModes[] = { "LOD Level", "Meshlet ID", "Solid Cyan" };
             ImGui::Combo("Wire Color", &wireframeColorMode_, wireModes, _countof(wireModes));
         }
@@ -1186,6 +1475,7 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
 
     // 2. Cluster LOD
     if (ImGui::CollapsingHeader("Cluster LOD", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::BeginDisabled(isTraditional);
         ImGui::Checkbox("Force Fixed LOD", &forceLodEnabled_);
         if (forceLodEnabled_) {
             ImGui::SliderInt("LOD Level", &forcedLodLevel_, 0, static_cast<int>(maxLodLevel_));
@@ -1199,10 +1489,15 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
                 ImGuiSliderFlags_Logarithmic
             );
         }
+        ImGui::EndDisabled();
+        if (isTraditional) {
+            ImGui::TextDisabled("Traditional (VS+IB) always draws full LOD0 (%u tris).", originalTriangles_);
+        }
     }
 
     // 3. Culling & Freeze
     if (ImGui::CollapsingHeader("Culling & Freeze", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::BeginDisabled(isTraditional);
         ImGui::Checkbox("Frustum Culling", &enableFrustumCull_);
         ImGui::SameLine();
         ImGui::Checkbox("Backface Cone Culling", &enableBackfaceCull_);
@@ -1219,6 +1514,7 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
             }
             ImGui::Checkbox("Show Frozen Frustum", &showFrozenFrustum_);
         }
+        ImGui::EndDisabled();
     }
 
     // 4. Camera
@@ -1307,12 +1603,8 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
         }
     }
 
-    // 6. Statistics & Per-LOD Breakdown
-    if (ImGui::CollapsingHeader("Statistics", ImGuiTreeNodeFlags_DefaultOpen)) {
-        const float triPct = (originalTriangles_ > 0)
-            ? (static_cast<float>(statsVisibleTriangles_) / static_cast<float>(originalTriangles_)) * 100.0f
-            : 0.0f;
-
+    // 6. Statistics, A/B Compare & Per-LOD Breakdown
+    if (ImGui::CollapsingHeader("Statistics & A/B Compare", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("Original Tris: %u  |  DAG Clusters: %u (LOD 0..%u)",
             originalTriangles_, totalClusters_, maxLodLevel_);
         if (loadedFromDiskCache_) {
@@ -1322,48 +1614,65 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
             ImGui::TextDisabled("DAG build: %.1f ms (%u threads)", dagBuildMs_, buildThreadsUsed_);
         }
 
-        ImGui::Text("DAG Cut: %u  |  Visible Meshlets: %u", statsCutClusters_, statsVisibleClusters_);
-        ImGui::Text("Rendered Tris: %u (%.1f%% of orig)", statsVisibleTriangles_, triPct);
-        ImGui::Text("Culled - Frustum: %u  |  Backface: %u", statsFrustumCulled_, statsBackfaceCulled_);
-
-        if (cullGpuTimer_.IsSupported() && renderGpuTimer_.IsSupported()) {
-            ImGui::Text("GPU Time - Cull: %.3f ms  |  Mesh: %.3f ms",
-                cullGpuTimer_.SmoothedPassMs(), renderGpuTimer_.SmoothedPassMs());
+        if (!isTraditional) {
+            const float triPct = (originalTriangles_ > 0)
+                ? (static_cast<float>(statsVisibleTriangles_) / static_cast<float>(originalTriangles_)) * 100.0f
+                : 0.0f;
+            ImGui::Text("DAG Cut: %u  |  Visible Meshlets: %u", statsCutClusters_, statsVisibleClusters_);
+            ImGui::Text("Rendered Tris: %u (%.1f%% of orig)", statsVisibleTriangles_, triPct);
+            ImGui::Text("Culled - Frustum: %u  |  Backface: %u", statsFrustumCulled_, statsBackfaceCulled_);
         }
 
-        if (ImGui::BeginTable("LodBreakdown", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("LOD", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
-            ImGui::TableSetupColumn("Visible", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Vis Tris", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("DAG Total", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableHeadersRow();
+        ImGui::Separator();
 
-            for (uint32_t l = 0; l <= maxLodLevel_ && l < kMaxLodLevels; ++l) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::ColorButton("##swatch", LodSwatchColor(l),
-                    ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
-                    ImVec2(em * 0.75f, em * 0.75f));
-                ImGui::SameLine();
-                ImGui::Text("L%u", l);
+        GpuAbUiDesc uiDesc{};
+        uiDesc.pathALabel = "Cluster LOD";
+        uiDesc.pathBLabel = "Traditional (VS+IB)";
+        uiDesc.pathASupported = meshShaderSupported_;
+        uiDesc.showComputeSubPass = true;
+        uiDesc.currentPathIndex = static_cast<uint32_t>(renderPath_);
+        uiDesc.liveCameraHash = ComputeCameraPoseHash(camera_.Position(), camera_.Forward());
+        DrawGpuAbCompareUi(uiDesc, gpuProfiler_, abBenchmark_, liveSnapshot_);
 
-                ImGui::TableSetColumnIndex(1);
-                ImGui::Text("%u", statsLodClusters_[l]);
+        if (!isTraditional) {
+            ImGui::Spacing();
+            if (ImGui::BeginTable("LodBreakdown", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("LOD", ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
+                ImGui::TableSetupColumn("Visible", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("Vis Tris", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("DAG Total", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
 
-                ImGui::TableSetColumnIndex(2);
-                ImGui::Text("%u", statsLodTriangles_[l]);
+                for (uint32_t l = 0; l <= maxLodLevel_ && l < kMaxLodLevels; ++l) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::ColorButton("##swatch", LodSwatchColor(l),
+                        ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                        ImVec2(em * 0.75f, em * 0.75f));
+                    ImGui::SameLine();
+                    ImGui::Text("L%u", l);
 
-                ImGui::TableSetColumnIndex(3);
-                ImGui::Text("%u (%uT)", totalClustersPerLod_[l], totalTrianglesPerLod_[l]);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::Text("%u", statsLodClusters_[l]);
+
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::Text("%u", statsLodTriangles_[l]);
+
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::Text("%u (%uT)", totalClustersPerLod_[l], totalTrianglesPerLod_[l]);
+                }
+                ImGui::EndTable();
             }
-            ImGui::EndTable();
         }
     }
 
     // 7. Shaders
     if (ImGui::Button("Reload Shaders")) {
         gfx.WaitForGpuIdle();
-        BuildPipelines(gfx);
+        if (meshShaderSupported_) {
+            BuildPipelines(gfx);
+        }
+        BuildTraditionalPipelines(gfx);
     }
     if (!shaderError_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.45f, 1.0f));

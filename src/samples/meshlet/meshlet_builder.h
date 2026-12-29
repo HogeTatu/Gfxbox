@@ -36,6 +36,7 @@ static_assert(sizeof(GpuMeshletBounds) == 48);
 
 struct MeshletBuildResult {
     std::vector<GpuVertex> vertices;
+    std::vector<uint32_t> indices; // Post-weld, vertex-cache-optimized LOD0 index buffer
     std::vector<GpuMeshlet> meshlets;
     std::vector<uint32_t> meshletVertices;
     std::vector<uint32_t> packedTriangles;

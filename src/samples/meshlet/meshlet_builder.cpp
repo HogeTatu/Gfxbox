@@ -147,6 +147,7 @@ MeshletBuildResult MeshletBuilder::Build(const MeshData& mesh) {
         result.bounds[mIdx] = gpuB;
     }
 
+    result.indices = std::move(weldedIndices);
     result.totalTriangles = totalTris;
     const auto tEnd = std::chrono::steady_clock::now();
     result.buildTimeMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();

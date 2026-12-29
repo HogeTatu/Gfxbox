@@ -4,7 +4,7 @@
 #include "core/sample.h"
 #include "samples/meshlet_lod/cluster_lod_builder.h"
 #include "utils/camera.h"
-#include "utils/gpu_timer.h"
+#include "utils/gpu_profiler.h"
 #include "utils/mesh_loader.h"
 
 #include <d3d12.h>
@@ -21,12 +21,22 @@ namespace gfxbox {
 
 class MeshletLodSample final : public ISample {
 public:
+    enum class RenderPath : uint32_t {
+        ClusterLod = 0,
+        Traditional = 1,
+    };
+
     bool OnInit(GfxContext& gfx) override;
     void OnShutdown(GfxContext& gfx) override;
     void OnResize(GfxContext& gfx, uint32_t width, uint32_t height) override;
     void OnUpdate(const FrameContext& frame) override;
     void OnRender(GfxContext& gfx, const FrameContext& frame) override;
     void OnGui(GfxContext& gfx) override;
+
+    void SetRenderPath(RenderPath path);
+    RenderPath ActiveRenderPath() const { return renderPath_; }
+    const GpuPassProfiler& Profiler() const { return gpuProfiler_; }
+    uint32_t OriginalTriangles() const { return originalTriangles_; }
 
 private:
     static constexpr uint32_t kMaxFrames = 2;
@@ -50,6 +60,7 @@ private:
 
     bool CheckMeshShaderSupport(GfxContext& gfx);
     bool BuildPipelines(GfxContext& gfx);
+    bool BuildTraditionalPipelines(GfxContext& gfx);
     bool BuildFrustumLinePipeline(GfxContext& gfx);
     bool CreateDepthResources(GfxContext& gfx, uint32_t width, uint32_t height);
     bool CreateFrameAndStatsResources(GfxContext& gfx);
@@ -59,9 +70,12 @@ private:
     bool UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodData& data);
     void RefreshExternalModelList();
     void SnapFrozenCamera();
+    GpuPathSnapshot BuildLiveSnapshot() const;
 
     bool meshShaderSupported_ = false;
     std::string supportMessage_;
+
+    RenderPath renderPath_ = RenderPath::ClusterLod;
 
     // Compute culling pipeline
     Microsoft::WRL::ComPtr<ID3D12RootSignature> cullRootSig_;
@@ -73,6 +87,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> meshWireframePso_;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> commandSignature_;
 
+    // Traditional VS + IB pipeline resources (renders full LOD0)
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> traditionalRootSig_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> traditionalSolidPso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> traditionalWireframePso_;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxFrames> traditionalConstantBuffers_{};
+
     // Frozen frustum wireframe pipeline
     Microsoft::WRL::ComPtr<ID3D12RootSignature> lineRootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> linePso_;
@@ -82,8 +102,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> depthBuffer_;
 
-    // Shared cluster LOD GPU buffers
+    // Shared cluster LOD GPU buffers (+ LOD0 index buffer for Traditional comparison)
     Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> indexBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> clusterBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> cullDataBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> meshletVertexBuffer_;
@@ -103,8 +124,9 @@ private:
     std::array<bool, kMaxFrames> statsRecorded_{};
     D3D12_RESOURCE_STATES statsBufferState_ = D3D12_RESOURCE_STATE_COPY_DEST;
 
-    GpuTimer cullGpuTimer_;
-    GpuTimer renderGpuTimer_;
+    GpuPassProfiler gpuProfiler_;
+    GpuAbBenchmark abBenchmark_;
+    GpuPathSnapshot liveSnapshot_;
     OrbitFlyCamera camera_;
 
     // Visualization, LOD & culling controls
@@ -132,6 +154,7 @@ private:
     float activeBoundsRadius_ = 1.0f;
 
     uint32_t originalTriangles_ = 0;
+    uint32_t originalIndexCount_ = 0;
     uint32_t totalVertices_ = 0;
     uint32_t totalClusters_ = 0;
     uint32_t maxLodLevel_ = 0;

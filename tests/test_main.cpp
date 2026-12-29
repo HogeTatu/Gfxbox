@@ -10,13 +10,16 @@
 #include "samples/meshlet/meshlet_builder.h"
 #include "samples/meshlet/meshlet_sample.h"
 #include "samples/meshlet_lod/cluster_lod_builder.h"
+#include "samples/meshlet_lod/meshlet_lod_sample.h"
 #include "samples/register_samples.h"
 #include "utils/camera.h"
+#include "utils/gpu_profiler.h"
 #include "utils/mesh_loader.h"
 
 #include <Windows.h>
 #include <objbase.h>
 
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -187,6 +190,10 @@ void RunUnitTests() {
             const MeshletBuildResult built = MeshletBuilder::Build(ico);
             GFX_EXPECT(!built.meshlets.empty());
             GFX_EXPECT(built.totalTriangles == expectedTris);
+            GFX_EXPECT(built.indices.size() == expectedTris * 3u);
+            for (uint32_t idx : built.indices) {
+                GFX_EXPECT(idx < built.vertices.size());
+            }
             GFX_EXPECT(built.bounds.size() == built.meshlets.size());
 
             uint32_t summedTris = 0;
@@ -218,14 +225,33 @@ void RunUnitTests() {
         GFX_EXPECT(!OrbitFlyCamera::IsSphereInFrustum(frustum, behind, 0.5f));
     }
 
-    // 9. ClusterLodBuilder DAG hierarchy, monotonicity, and CPU cut validation
+    // 9. ClusterLodBuilder DAG hierarchy, monotonicity, CPU cut, and disk cache v2 validation
     {
         const MeshData ico = MeshLoader::GenerateIcosphere(4);
         const ClusterLodData lod = ClusterLodBuilder::Build(ico);
         GFX_EXPECT(lod.originalTriangleCount == 5120u);
+        GFX_EXPECT(lod.indices.size() == lod.originalTriangleCount * 3u);
+        for (uint32_t idx : lod.indices) {
+            GFX_EXPECT(idx < lod.vertices.size());
+        }
         GFX_EXPECT(lod.maxLodLevel >= 2u);
         GFX_EXPECT(!lod.clusters.empty());
         GFX_EXPECT(lod.clusters.size() == lod.cullData.size());
+
+        // Disk cache v2 round-trip test
+        {
+            const std::filesystem::path tmpCache =
+                std::filesystem::path("artifacts") / "cache" / "test_v2_roundtrip.gfxlod";
+            GFX_EXPECT(ClusterLodBuilder::SaveCache(tmpCache, 123456ull, 7890ll, lod));
+            ClusterLodData reloaded{};
+            GFX_EXPECT(ClusterLodBuilder::TryLoadCache(tmpCache, 123456ull, 7890ll, reloaded));
+            GFX_EXPECT(reloaded.loadedFromCache);
+            GFX_EXPECT(reloaded.indices.size() == lod.indices.size());
+            GFX_EXPECT(reloaded.indices == lod.indices);
+            GFX_EXPECT(reloaded.clusters.size() == lod.clusters.size());
+            std::error_code ec;
+            std::filesystem::remove(tmpCache, ec);
+        }
 
         uint32_t rootCount = 0;
         uint32_t rootTriangles = 0;
@@ -265,6 +291,19 @@ void RunUnitTests() {
         }
     }
 
+    // 10. GPU A/B delta and speedup helpers
+    {
+        GFX_EXPECT(std::abs(ComputeReductionPercent(25.0, 100.0) - 75.0) < 1e-6);
+        GFX_EXPECT(std::abs(ComputeSpeedupRatio(2.0, 8.0) - 4.0) < 1e-6);
+        GFX_EXPECT(ComputeReductionPercent(10.0, 0.0) == 0.0);
+        GFX_EXPECT(ComputeSpeedupRatio(0.0, 10.0) == 0.0);
+        GFX_EXPECT(ComputeSpeedupRatio(10.0, 0.0) == 0.0);
+
+        const GpuAbDelta delta = ComputeAbDelta(2.5, 10.0);
+        GFX_EXPECT(std::abs(delta.reductionPercent - 75.0) < 1e-6);
+        GFX_EXPECT(std::abs(delta.speedupRatio - 4.0) < 1e-6);
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -293,6 +332,8 @@ void RunShaderTests() {
         { "meshlet_lod/meshlet_lod_render.hlsl", "PSMain", "ps_6_5" },
         { "meshlet_lod/frustum_lines.hlsl", "VSMain", "vs_6_0" },
         { "meshlet_lod/frustum_lines.hlsl", "PSMain", "ps_6_0" },
+        { "utils/traditional_mesh.hlsl", "VSMain", "vs_6_0" },
+        { "utils/traditional_mesh.hlsl", "PSMain", "ps_6_0" },
     };
 
     for (const auto& target : kTargets) {
@@ -391,8 +432,80 @@ void RunD3D12RegressionTests() {
         GFX_EXPECT(gfx.EndFrame(false));
     }
 
+    // Exercise Meshlet <-> Traditional path switch and GpuPassProfiler readback.
+    sample.SetRenderPath(MeshletSample::RenderPath::Traditional);
+    for (uint32_t i = 0; i < 4; ++i) {
+        window.PollEvents();
+        timer.Tick();
+        imgui.BeginFrame();
+        sample.OnGui(gfx);
+
+        FrameContext frame{};
+        GFX_EXPECT(gfx.BeginFrame(frame));
+        frame.deltaSeconds = timer.DeltaSeconds();
+        frame.elapsedSeconds = timer.ElapsedSeconds();
+        frame.sampleFrameCount = 10 + i;
+        sample.OnUpdate(frame);
+        sample.OnRender(gfx, frame);
+        imgui.Render(frame.cmdList, frame.backBufferRtv);
+        GFX_EXPECT(gfx.EndFrame(false));
+    }
+    GFX_EXPECT(sample.Profiler().IsPipelineStatsSupported());
+    GFX_EXPECT(sample.Profiler().Metrics(0).valid);
+    GFX_EXPECT(sample.Profiler().Metrics(0).iaPrimitives > 0);
+    GFX_EXPECT(sample.Profiler().Metrics(0).cInvocations > 0);
+
     gfx.WaitForGpuIdle();
     sample.OnShutdown(gfx);
+
+    // Exercise MeshletLodSample Cluster LOD <-> Traditional path switch and profiler readback.
+    {
+        MeshletLodSample lodSample;
+        GFX_EXPECT(lodSample.OnInit(gfx));
+        lodSample.OnResize(gfx, 800, 450);
+
+        for (uint32_t i = 0; i < 4; ++i) {
+            window.PollEvents();
+            timer.Tick();
+            imgui.BeginFrame();
+            lodSample.OnGui(gfx);
+
+            FrameContext frame{};
+            GFX_EXPECT(gfx.BeginFrame(frame));
+            frame.deltaSeconds = timer.DeltaSeconds();
+            frame.elapsedSeconds = timer.ElapsedSeconds();
+            frame.sampleFrameCount = i;
+            lodSample.OnUpdate(frame);
+            lodSample.OnRender(gfx, frame);
+            imgui.Render(frame.cmdList, frame.backBufferRtv);
+            GFX_EXPECT(gfx.EndFrame(false));
+        }
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).valid);
+
+        lodSample.SetRenderPath(MeshletLodSample::RenderPath::Traditional);
+        for (uint32_t i = 0; i < 4; ++i) {
+            window.PollEvents();
+            timer.Tick();
+            imgui.BeginFrame();
+            lodSample.OnGui(gfx);
+
+            FrameContext frame{};
+            GFX_EXPECT(gfx.BeginFrame(frame));
+            frame.deltaSeconds = timer.DeltaSeconds();
+            frame.elapsedSeconds = timer.ElapsedSeconds();
+            frame.sampleFrameCount = 4 + i;
+            lodSample.OnUpdate(frame);
+            lodSample.OnRender(gfx, frame);
+            imgui.Render(frame.cmdList, frame.backBufferRtv);
+            GFX_EXPECT(gfx.EndFrame(false));
+        }
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).valid);
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).iaPrimitives == lodSample.OriginalTriangles());
+
+        gfx.WaitForGpuIdle();
+        lodSample.OnShutdown(gfx);
+    }
+
     imgui.Shutdown();
 
     const uint32_t errCount = gfx.Diagnostics().ErrorCount();

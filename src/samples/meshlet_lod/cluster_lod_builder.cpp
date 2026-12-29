@@ -386,7 +386,7 @@ struct GroupBuildOutput {
 };
 
 constexpr char kCacheMagic[8] = { 'G', 'F', 'X', 'L', 'O', 'D', '0', '1' };
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2;
 
 struct DiskCacheHeader {
     char magic[8];
@@ -399,6 +399,7 @@ struct DiskCacheHeader {
     uint32_t clustersPerLod[kMaxLodLevels];
     uint32_t trianglesPerLod[kMaxLodLevels];
     uint64_t vertexCount;
+    uint64_t indexCount;
     uint64_t clusterCount;
     uint64_t cullDataCount;
     uint64_t meshletVertexCount;
@@ -482,6 +483,7 @@ ClusterLodData ClusterLodBuilder::Build(const MeshData& mesh) {
     if (clusters.empty()) {
         return output;
     }
+    output.indices = std::move(weldedIndices);
 
     std::vector<int> pending(clusters.size());
     for (size_t i = 0; i < clusters.size(); ++i) {
@@ -791,7 +793,8 @@ bool ClusterLodBuilder::TryLoadCache(
         hdr.sourceSize != expectedSourceSize ||
         hdr.sourceMtime != expectedSourceMtime ||
         hdr.clusterCount == 0 ||
-        hdr.clusterCount != hdr.cullDataCount) {
+        hdr.clusterCount != hdr.cullDataCount ||
+        hdr.indexCount != static_cast<uint64_t>(hdr.originalTriangleCount) * 3ull) {
         return false;
     }
 
@@ -801,6 +804,7 @@ bool ClusterLodBuilder::TryLoadCache(
     std::memcpy(outData.trianglesPerLod.data(), hdr.trianglesPerLod, sizeof(hdr.trianglesPerLod));
 
     outData.vertices.resize(static_cast<size_t>(hdr.vertexCount));
+    outData.indices.resize(static_cast<size_t>(hdr.indexCount));
     outData.clusters.resize(static_cast<size_t>(hdr.clusterCount));
     outData.cullData.resize(static_cast<size_t>(hdr.cullDataCount));
     outData.meshletVertices.resize(static_cast<size_t>(hdr.meshletVertexCount));
@@ -808,6 +812,8 @@ bool ClusterLodBuilder::TryLoadCache(
 
     ifs.read(reinterpret_cast<char*>(outData.vertices.data()),
         static_cast<std::streamsize>(outData.vertices.size() * sizeof(LodGpuVertex)));
+    ifs.read(reinterpret_cast<char*>(outData.indices.data()),
+        static_cast<std::streamsize>(outData.indices.size() * sizeof(uint32_t)));
     ifs.read(reinterpret_cast<char*>(outData.clusters.data()),
         static_cast<std::streamsize>(outData.clusters.size() * sizeof(LodGpuCluster)));
     ifs.read(reinterpret_cast<char*>(outData.cullData.data()),
@@ -855,6 +861,7 @@ bool ClusterLodBuilder::SaveCache(
     std::memcpy(hdr.clustersPerLod, data.clustersPerLod.data(), sizeof(hdr.clustersPerLod));
     std::memcpy(hdr.trianglesPerLod, data.trianglesPerLod.data(), sizeof(hdr.trianglesPerLod));
     hdr.vertexCount = data.vertices.size();
+    hdr.indexCount = data.indices.size();
     hdr.clusterCount = data.clusters.size();
     hdr.cullDataCount = data.cullData.size();
     hdr.meshletVertexCount = data.meshletVertices.size();
@@ -863,6 +870,8 @@ bool ClusterLodBuilder::SaveCache(
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     ofs.write(reinterpret_cast<const char*>(data.vertices.data()),
         static_cast<std::streamsize>(data.vertices.size() * sizeof(LodGpuVertex)));
+    ofs.write(reinterpret_cast<const char*>(data.indices.data()),
+        static_cast<std::streamsize>(data.indices.size() * sizeof(uint32_t)));
     ofs.write(reinterpret_cast<const char*>(data.clusters.data()),
         static_cast<std::streamsize>(data.clusters.size() * sizeof(LodGpuCluster)));
     ofs.write(reinterpret_cast<const char*>(data.cullData.data()),

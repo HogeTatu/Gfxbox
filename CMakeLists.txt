@@ -58,6 +58,8 @@ add_library(gfxbox_core STATIC
 add_library(gfxbox_utils STATIC
     src/utils/camera.h
     src/utils/camera.cpp
+    src/utils/gpu_profiler.h
+    src/utils/gpu_profiler.cpp
     src/utils/gpu_timer.h
     src/utils/gpu_timer.cpp
     src/utils/mesh_loader.h
@@ -210,6 +212,18 @@ gfxbox_register_shader(
 gfxbox_register_shader(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/frustum_lines.hlsl"
     DEST_REL "meshlet_lod/frustum_lines.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/shaders/traditional_mesh.hlsl"
+    DEST_REL "utils/traditional_mesh.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/shaders/traditional_mesh.hlsl"
+    DEST_REL "utils/traditional_mesh.hlsl"
     ENTRY "PSMain"
     PROFILE "ps_6_0"
 )

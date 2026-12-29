@@ -59,6 +59,7 @@ static_assert(sizeof(LodGpuClusterCullData) == 96);
 
 struct ClusterLodData {
     std::vector<LodGpuVertex> vertices;
+    std::vector<uint32_t> indices; // Post-weld, vertex-cache-optimized LOD0 index buffer
     std::vector<LodGpuCluster> clusters;
     std::vector<LodGpuClusterCullData> cullData;
     std::vector<uint32_t> meshletVertices;

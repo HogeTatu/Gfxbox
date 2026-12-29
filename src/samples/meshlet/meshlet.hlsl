@@ -12,6 +12,7 @@ groupshared MeshPayload s_payload;
 groupshared uint s_visibleCount;
 groupshared uint s_frustumCulled;
 groupshared uint s_backfaceCulled;
+groupshared uint s_visibleTriangles;
 
 bool IsVisible(uint meshletId, out bool culledByFrustum, out bool culledByBackface) {
     culledByFrustum = false;
@@ -55,6 +56,7 @@ void ASMain(uint gtid : SV_GroupThreadID, uint dtid : SV_DispatchThreadID) {
         s_visibleCount = 0;
         s_frustumCulled = 0;
         s_backfaceCulled = 0;
+        s_visibleTriangles = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -65,6 +67,8 @@ void ASMain(uint gtid : SV_GroupThreadID, uint dtid : SV_DispatchThreadID) {
             uint slot = 0;
             InterlockedAdd(s_visibleCount, 1, slot);
             s_payload.meshletIndices[slot] = dtid;
+            uint dummyTri = 0;
+            InterlockedAdd(s_visibleTriangles, gMeshlets[dtid].triangleCount, dummyTri);
         } else if (culledFrustum) {
             uint dummy = 0;
             InterlockedAdd(s_frustumCulled, 1, dummy);
@@ -88,6 +92,10 @@ void ASMain(uint gtid : SV_GroupThreadID, uint dtid : SV_DispatchThreadID) {
         if (s_backfaceCulled > 0) {
             uint prev = 0;
             gStats.InterlockedAdd(8, s_backfaceCulled, prev);
+        }
+        if (s_visibleTriangles > 0) {
+            uint prev = 0;
+            gStats.InterlockedAdd(12, s_visibleTriangles, prev);
         }
     }
 
