@@ -13,7 +13,8 @@ void ClearColorSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
 }
 
 void ClearColorSample::OnGui(GfxContext& /*gfx*/) {
-    ImGui::SetNextWindowPos(ImVec2(12.0f, 56.0f), ImGuiCond_FirstUseEver);
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImVec2(em * 0.75f, em * 4.6f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Clear Color Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::ColorPicker4("Clear Color", clearColor_);
         ImGui::Separator();

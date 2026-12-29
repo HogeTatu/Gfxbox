@@ -280,7 +280,8 @@ void HelloTriangleSample::OnRender(GfxContext& /*gfx*/, const FrameContext& fram
 }
 
 void HelloTriangleSample::OnGui(GfxContext& gfx) {
-    ImGui::SetNextWindowPos(ImVec2(12.0f, 56.0f), ImGuiCond_FirstUseEver);
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImVec2(em * 0.75f, em * 4.6f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Hello Triangle Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Checkbox("Auto Rotate", &autoRotate_);
         ImGui::SliderFloat("Rotation Speed", &rotationSpeed_, -4.0f, 4.0f, "%.2f rad/s");

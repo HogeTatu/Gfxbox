@@ -4,7 +4,10 @@
 #include <imgui_impl_dx12.h>
 #include <imgui_impl_win32.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
 
 namespace gfxbox {
 
@@ -44,10 +47,30 @@ bool ImGuiLayer::Initialize(HWND hwnd, GfxContext& gfx, bool disableIniFile) {
     }
 
     ImGui::StyleColorsDark();
+
+    const float rawDpiScale = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
+    const float dpiScale = std::clamp(rawDpiScale, 1.0f, 3.0f);
+    const float fontSizePx = std::round(16.0f * dpiScale);
+
+    constexpr const char* kSegoeUiPath = "C:\\Windows\\Fonts\\segoeui.ttf";
+    std::error_code ec;
+    if (std::filesystem::exists(kSegoeUiPath, ec)) {
+        io.Fonts->AddFontFromFileTTF(kSegoeUiPath, fontSizePx);
+    } else {
+        ImFontConfig fontCfg{};
+        fontCfg.SizePixels = fontSizePx;
+        io.Fonts->AddFontDefault(&fontCfg);
+    }
+
     ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowPadding = ImVec2(16.0f, 14.0f);
+    style.FramePadding = ImVec2(10.0f, 6.0f);
+    style.ItemSpacing = ImVec2(10.0f, 8.0f);
     style.WindowRounding = 6.0f;
+    style.ChildRounding = 6.0f;
     style.FrameRounding = 4.0f;
     style.GrabRounding = 4.0f;
+    style.ScaleAllSizes(dpiScale);
 
     if (!ImGui_ImplWin32_Init(hwnd)) {
         std::fprintf(stderr, "[ImGuiLayer] ImGui_ImplWin32_Init failed.\n");

@@ -42,7 +42,8 @@ int App::Run(const CliOptions& options, const SampleRegistry& registry) {
         return kExitCliError;
     }
 
-    if (!window_.Create(L"Gfxbox", Window::kDefaultWidth, Window::kDefaultHeight)) {
+    const bool activateWindow = !options.maxFrames.has_value();
+    if (!window_.Create(L"Gfxbox", Window::kDefaultWidth, Window::kDefaultHeight, activateWindow)) {
         return kExitRuntimeError;
     }
 
@@ -269,7 +270,8 @@ bool App::ApplyPendingTransition(const SampleRegistry& registry, bool launchedFr
 }
 
 void App::DrawActiveSampleOverlay(const SampleRegistry& registry) {
-    ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_Always);
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImVec2(em * 0.75f, em * 0.75f), ImGuiCond_Always);
     constexpr ImGuiWindowFlags kBarFlags =
         ImGuiWindowFlags_NoDecoration |
         ImGuiWindowFlags_AlwaysAutoResize |
@@ -287,7 +289,7 @@ void App::DrawActiveSampleOverlay(const SampleRegistry& registry) {
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(200.0f);
+    ImGui::SetNextItemWidth(em * 12.0f);
     const SampleEntry* currentEntry = registry.Find(currentSampleId_);
     const char* preview = currentEntry ? currentEntry->info.name.c_str() : currentSampleId_.c_str();
     if (ImGui::BeginCombo("##SampleSwitch", preview)) {

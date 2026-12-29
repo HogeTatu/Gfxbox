@@ -92,12 +92,13 @@ gfxbox_register_shader(
     PROFILE "ps_6_0"
 )
 
-add_executable(gfxbox
+add_executable(gfxbox WIN32
     src/main.cpp
 )
 target_link_libraries(gfxbox PRIVATE gfxbox_core)
 if(MSVC)
     target_compile_options(gfxbox PRIVATE /W4 /permissive- /utf-8 /EHsc)
+    target_link_options(gfxbox PRIVATE "/ENTRY:mainCRTStartup")
 endif()
 add_dependencies(gfxbox gfxbox_shaders)
 gfxbox_copy_dxc_runtime(gfxbox)

@@ -79,18 +79,25 @@ void D3D12Diagnostics::PollMessages(ID3D12Device* device) {
         }
 
         const char* text = msg->pDescription ? msg->pDescription : "(no description)";
+        char line[2048];
         switch (msg->Severity) {
             case D3D12_MESSAGE_SEVERITY_CORRUPTION:
                 ++errorCount_;
-                std::fprintf(stderr, "[D3D12 CORRUPTION #%d] %s\n", static_cast<int>(msg->ID), text);
+                std::snprintf(line, sizeof(line), "[D3D12 CORRUPTION #%d] %s\n", static_cast<int>(msg->ID), text);
+                std::fputs(line, stderr);
+                OutputDebugStringA(line);
                 break;
             case D3D12_MESSAGE_SEVERITY_ERROR:
                 ++errorCount_;
-                std::fprintf(stderr, "[D3D12 ERROR #%d] %s\n", static_cast<int>(msg->ID), text);
+                std::snprintf(line, sizeof(line), "[D3D12 ERROR #%d] %s\n", static_cast<int>(msg->ID), text);
+                std::fputs(line, stderr);
+                OutputDebugStringA(line);
                 break;
             case D3D12_MESSAGE_SEVERITY_WARNING:
                 ++warningCount_;
-                std::fprintf(stderr, "[D3D12 WARN #%d] %s\n", static_cast<int>(msg->ID), text);
+                std::snprintf(line, sizeof(line), "[D3D12 WARN #%d] %s\n", static_cast<int>(msg->ID), text);
+                std::fputs(line, stderr);
+                OutputDebugStringA(line);
                 break;
             default:
                 break;

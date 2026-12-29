@@ -224,20 +224,18 @@ ShaderCompileResult ShaderCompiler::CompileInternal(
         if (result.errorMessage.empty()) {
             result.errorMessage = "HLSL compilation failed with status error.";
         }
-        std::fprintf(stderr, "[ShaderCompiler] Failed compiling '%s' (%s / %s):\n%s\n",
-            sourcePath.string().c_str(),
-            desc.entryPoint.c_str(),
-            desc.targetProfile.c_str(),
-            result.errorMessage.c_str());
+        const std::string formatted = "[ShaderCompiler] Failed compiling '" + sourcePath.string() +
+            "' (" + desc.entryPoint + " / " + desc.targetProfile + "):\n" + result.errorMessage + "\n";
+        std::fputs(formatted.c_str(), stderr);
+        OutputDebugStringA(formatted.c_str());
         return result;
     }
 
     if (!result.errorMessage.empty()) {
-        std::fprintf(stderr, "[ShaderCompiler] Warnings compiling '%s' (%s / %s):\n%s\n",
-            sourcePath.string().c_str(),
-            desc.entryPoint.c_str(),
-            desc.targetProfile.c_str(),
-            result.errorMessage.c_str());
+        const std::string formatted = "[ShaderCompiler] Warnings compiling '" + sourcePath.string() +
+            "' (" + desc.entryPoint + " / " + desc.targetProfile + "):\n" + result.errorMessage + "\n";
+        std::fputs(formatted.c_str(), stderr);
+        OutputDebugStringA(formatted.c_str());
     }
 
     ComPtr<IDxcBlob> objectBlob;

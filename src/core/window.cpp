@@ -21,7 +21,11 @@ Window::~Window() {
     Destroy();
 }
 
-bool Window::Create(std::wstring_view title, uint32_t clientWidth, uint32_t clientHeight) {
+bool Window::Create(
+    std::wstring_view title,
+    uint32_t clientWidth,
+    uint32_t clientHeight,
+    bool activateWindow) {
     // Ensure sharp rendering on high-DPI displays without blurry OS scaling.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -80,8 +84,16 @@ bool Window::Create(std::wstring_view title, uint32_t clientWidth, uint32_t clie
         return false;
     }
 
-    ShowWindow(hwnd_, SW_SHOW);
-    UpdateWindow(hwnd_);
+    if (activateWindow) {
+        ShowWindow(hwnd_, SW_SHOWNORMAL);
+        UpdateWindow(hwnd_);
+        BringWindowToTop(hwnd_);
+        SetForegroundWindow(hwnd_);
+        SetFocus(hwnd_);
+    } else {
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd_);
+    }
 
     RECT clientRect{};
     if (GetClientRect(hwnd_, &clientRect)) {

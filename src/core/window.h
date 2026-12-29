@@ -18,7 +18,12 @@ public:
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
 
-    bool Create(std::wstring_view title, uint32_t clientWidth = kDefaultWidth, uint32_t clientHeight = kDefaultHeight);
+    bool Create(
+        std::wstring_view title,
+        uint32_t clientWidth = kDefaultWidth,
+        uint32_t clientHeight = kDefaultHeight,
+        bool activateWindow = true
+    );
     void Destroy();
 
     // Pumps pending OS messages. Returns false once WM_QUIT has been received.
