@@ -9,6 +9,7 @@
 #include "core/window.h"
 #include "samples/meshlet/meshlet_builder.h"
 #include "samples/meshlet/meshlet_sample.h"
+#include "samples/meshlet_lod/cluster_lod_builder.h"
 #include "samples/register_samples.h"
 #include "utils/camera.h"
 #include "utils/mesh_loader.h"
@@ -126,14 +127,16 @@ void RunUnitTests() {
     {
         SampleRegistry registry;
         RegisterAllSamples(registry);
-        GFX_EXPECT(registry.Entries().size() >= 3);
+        GFX_EXPECT(registry.Entries().size() >= 4);
         GFX_EXPECT(registry.Find("clear_color") != nullptr);
         GFX_EXPECT(registry.Find("hello_triangle") != nullptr);
         GFX_EXPECT(registry.Find("meshlet") != nullptr);
+        GFX_EXPECT(registry.Find("meshlet_lod") != nullptr);
         GFX_EXPECT(registry.Find("does_not_exist") == nullptr);
         GFX_EXPECT(registry.Create("clear_color") != nullptr);
         GFX_EXPECT(registry.Create("hello_triangle") != nullptr);
         GFX_EXPECT(registry.Create("meshlet") != nullptr);
+        GFX_EXPECT(registry.Create("meshlet_lod") != nullptr);
 
         SampleEntry dup{};
         dup.info.id = "clear_color";
@@ -215,6 +218,53 @@ void RunUnitTests() {
         GFX_EXPECT(!OrbitFlyCamera::IsSphereInFrustum(frustum, behind, 0.5f));
     }
 
+    // 9. ClusterLodBuilder DAG hierarchy, monotonicity, and CPU cut validation
+    {
+        const MeshData ico = MeshLoader::GenerateIcosphere(4);
+        const ClusterLodData lod = ClusterLodBuilder::Build(ico);
+        GFX_EXPECT(lod.originalTriangleCount == 5120u);
+        GFX_EXPECT(lod.maxLodLevel >= 2u);
+        GFX_EXPECT(!lod.clusters.empty());
+        GFX_EXPECT(lod.clusters.size() == lod.cullData.size());
+
+        uint32_t rootCount = 0;
+        uint32_t rootTriangles = 0;
+        for (size_t i = 0; i < lod.clusters.size(); ++i) {
+            const LodGpuCluster& c = lod.clusters[i];
+            const LodGpuClusterCullData& cd = lod.cullData[i];
+            GFX_EXPECT(c.vertexCount > 0 && c.vertexCount <= kLodMaxVertices);
+            GFX_EXPECT(c.triangleCount > 0 && c.triangleCount <= kLodMaxTriangles);
+
+            if (cd.parentError >= 1e29f) {
+                ++rootCount;
+                rootTriangles += c.triangleCount;
+            } else {
+                // Monotonicity: parentError >= selfError and parentSphere encloses selfSphere.
+                GFX_EXPECT(cd.parentError >= cd.selfError);
+                const float dx = cd.parentCenter[0] - cd.selfCenter[0];
+                const float dy = cd.parentCenter[1] - cd.selfCenter[1];
+                const float dz = cd.parentCenter[2] - cd.selfCenter[2];
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                GFX_EXPECT(dist + cd.selfRadius <= cd.parentRadius + 1e-4f);
+            }
+        }
+        GFX_EXPECT(rootCount > 0);
+        GFX_EXPECT(rootTriangles < lod.originalTriangleCount / 2u);
+
+        const DirectX::XMFLOAT3 camPos{ 0.0f, 0.0f, 3.0f };
+        const float cotHalf = 2.1445f;
+        const auto fineCut = ClusterLodBuilder::EvaluateCpuCut(lod, camPos, cotHalf, 0.05f, 1080.0f, 0.001f);
+        const auto midCut = ClusterLodBuilder::EvaluateCpuCut(lod, camPos, cotHalf, 0.05f, 1080.0f, 8.0f);
+        const auto coarseCut = ClusterLodBuilder::EvaluateCpuCut(lod, camPos, cotHalf, 0.05f, 1080.0f, 1e6f);
+
+        GFX_EXPECT(!fineCut.empty());
+        GFX_EXPECT(!midCut.empty());
+        GFX_EXPECT(coarseCut.size() == rootCount);
+        for (uint32_t cid : fineCut) {
+            GFX_EXPECT(lod.clusters[cid].lodLevel == 0u);
+        }
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -238,6 +288,11 @@ void RunShaderTests() {
         { "meshlet/meshlet.hlsl", "PSMain", "ps_6_5" },
         { "meshlet/frustum_lines.hlsl", "VSMain", "vs_6_0" },
         { "meshlet/frustum_lines.hlsl", "PSMain", "ps_6_0" },
+        { "meshlet_lod/meshlet_lod_cull.hlsl", "CSMain", "cs_6_5" },
+        { "meshlet_lod/meshlet_lod_render.hlsl", "MSMain", "ms_6_5" },
+        { "meshlet_lod/meshlet_lod_render.hlsl", "PSMain", "ps_6_5" },
+        { "meshlet_lod/frustum_lines.hlsl", "VSMain", "vs_6_0" },
+        { "meshlet_lod/frustum_lines.hlsl", "PSMain", "ps_6_0" },
     };
 
     for (const auto& target : kTargets) {
