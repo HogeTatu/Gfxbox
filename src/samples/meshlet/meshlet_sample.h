@@ -28,6 +28,8 @@ public:
     void OnRender(GfxContext& gfx, const FrameContext& frame) override;
     void OnGui(GfxContext& gfx) override;
 
+    bool SetIcosphereSubdivision(GfxContext& gfx, uint32_t subdivisions);
+
 private:
     static constexpr uint32_t kMaxFrames = 2;
 

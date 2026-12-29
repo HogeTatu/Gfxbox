@@ -1,8 +1,14 @@
 #include "app/cli_options.h"
 #include "app/sample_registry.h"
+#include "core/d3d12_diagnostics.h"
+#include "core/frame_timer.h"
+#include "core/gfx_context.h"
+#include "core/imgui_layer.h"
 #include "core/screen_capture.h"
 #include "core/shader_compiler.h"
+#include "core/window.h"
 #include "samples/meshlet/meshlet_builder.h"
+#include "samples/meshlet/meshlet_sample.h"
 #include "samples/register_samples.h"
 #include "utils/camera.h"
 #include "utils/mesh_loader.h"
@@ -164,29 +170,32 @@ void RunUnitTests() {
         GFX_EXPECT(gStats.distinctRgbCount == 3);
     }
 
-    // 7. Procedural Icosphere + MeshletBuilder validation
+    // 7. Procedural Icosphere + MeshletBuilder validation across all UI subdiv levels (1..6)
     {
-        const MeshData ico = MeshLoader::GenerateIcosphere(3);
-        GFX_EXPECT(ico.indices.size() == 1280u * 3u);
-        GFX_EXPECT(ico.boundsRadius == 1.0f);
-        for (uint32_t idx : ico.indices) {
-            GFX_EXPECT(idx < ico.vertices.size());
-        }
+        for (uint32_t subdiv = 1; subdiv <= 6; ++subdiv) {
+            const uint32_t expectedTris = 20u << (subdiv * 2u);
+            const MeshData ico = MeshLoader::GenerateIcosphere(subdiv);
+            GFX_EXPECT(ico.indices.size() == expectedTris * 3u);
+            GFX_EXPECT(ico.boundsRadius == 1.0f);
+            for (uint32_t idx : ico.indices) {
+                GFX_EXPECT(idx < ico.vertices.size());
+            }
 
-        const MeshletBuildResult built = MeshletBuilder::Build(ico);
-        GFX_EXPECT(!built.meshlets.empty());
-        GFX_EXPECT(built.totalTriangles == 1280u);
-        GFX_EXPECT(built.bounds.size() == built.meshlets.size());
+            const MeshletBuildResult built = MeshletBuilder::Build(ico);
+            GFX_EXPECT(!built.meshlets.empty());
+            GFX_EXPECT(built.totalTriangles == expectedTris);
+            GFX_EXPECT(built.bounds.size() == built.meshlets.size());
 
-        uint32_t summedTris = 0;
-        for (size_t i = 0; i < built.meshlets.size(); ++i) {
-            const GpuMeshlet& m = built.meshlets[i];
-            GFX_EXPECT(m.vertexCount > 0 && m.vertexCount <= kMaxMeshletVertices);
-            GFX_EXPECT(m.triangleCount > 0 && m.triangleCount <= kMaxMeshletTriangles);
-            GFX_EXPECT(built.bounds[i].radius > 0.0f);
-            summedTris += m.triangleCount;
+            uint32_t summedTris = 0;
+            for (size_t i = 0; i < built.meshlets.size(); ++i) {
+                const GpuMeshlet& m = built.meshlets[i];
+                GFX_EXPECT(m.vertexCount > 0 && m.vertexCount <= kMaxMeshletVertices);
+                GFX_EXPECT(m.triangleCount > 0 && m.triangleCount <= kMaxMeshletTriangles);
+                GFX_EXPECT(built.bounds[i].radius > 0.0f);
+                summedTris += m.triangleCount;
+            }
+            GFX_EXPECT(summedTris == built.totalTriangles);
         }
-        GFX_EXPECT(summedTris == built.totalTriangles);
     }
 
     // 8. OrbitFlyCamera frustum extraction & sphere test
@@ -263,6 +272,66 @@ void RunShaderTests() {
     std::printf("[PASS] Shader compilation tests completed.\n");
 }
 
+void RunD3D12RegressionTests() {
+    using namespace gfxbox;
+
+    Window window;
+    GFX_EXPECT(window.Create(L"Gfxbox D3D12 Regression", 640, 360, false));
+
+    GfxContext gfx;
+    GfxContextOptions gfxOpts{};
+    gfxOpts.enableDebugLayer = true;
+    gfxOpts.strictD3D12 = true;
+    GFX_EXPECT(gfx.Initialize(window.Handle(), window.Width(), window.Height(), gfxOpts));
+
+    ImGuiLayer imgui;
+    GFX_EXPECT(imgui.Initialize(window.Handle(), gfx, true));
+
+    MeshletSample sample;
+    GFX_EXPECT(sample.OnInit(gfx));
+
+    const uint32_t kSubdivSequence[] = { 5, 2, 6, 1, 4 };
+    FrameTimer timer;
+
+    for (uint32_t idx = 0; idx < _countof(kSubdivSequence); ++idx) {
+        window.PollEvents();
+        timer.Tick();
+
+        imgui.BeginFrame();
+        if (idx > 0) {
+            GFX_EXPECT(sample.SetIcosphereSubdivision(gfx, kSubdivSequence[idx]));
+        }
+        sample.OnGui(gfx);
+
+        FrameContext frame{};
+        GFX_EXPECT(gfx.BeginFrame(frame));
+        frame.deltaSeconds = timer.DeltaSeconds();
+        frame.elapsedSeconds = timer.ElapsedSeconds();
+        frame.sampleFrameCount = idx;
+
+        sample.OnUpdate(frame);
+        sample.OnRender(gfx, frame);
+        imgui.Render(frame.cmdList, frame.backBufferRtv);
+        GFX_EXPECT(gfx.EndFrame(false));
+    }
+
+    gfx.WaitForGpuIdle();
+    sample.OnShutdown(gfx);
+    imgui.Shutdown();
+
+    const uint32_t errCount = gfx.Diagnostics().ErrorCount();
+    const bool devRemoved = gfx.Diagnostics().HadDeviceRemoved();
+    gfx.Shutdown();
+    window.Destroy();
+
+    const bool hasLiveObjects = D3D12Diagnostics::CheckLiveObjects();
+    GFX_EXPECT(errCount == 0);
+    GFX_EXPECT(!devRemoved);
+    GFX_EXPECT(!hasLiveObjects);
+
+    std::printf("[PASS] D3D12 dynamic subdiv rebuild regression test completed.\n");
+}
+
 void VerifyPngFile(const std::filesystem::path& pngPath, bool expectNonUniform) {
     using namespace gfxbox;
 
@@ -312,6 +381,8 @@ int main(int argc, char** argv) {
             RunUnitTests();
         } else if (suite == "shaders") {
             RunShaderTests();
+        } else if (suite == "d3d12") {
+            RunD3D12RegressionTests();
         } else {
             std::fprintf(stderr, "Unknown test suite '%s'.\n", argv[2]);
             return 2;

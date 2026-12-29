@@ -118,8 +118,23 @@ int App::Run(const CliOptions& options, const SampleRegistry& registry) {
 
         timer_.Tick();
 
+        if (!options.noUi) {
+            imgui_.BeginFrame();
+            if (currentSample_) {
+                DrawActiveSampleOverlay(registry);
+                currentSample_->OnGui(gfx_);
+            } else {
+                if (const auto selected = bootMenu_.DrawGui(registry, gfx_, timer_)) {
+                    pendingTransition_ = TransitionToSample{ *selected };
+                }
+            }
+        }
+
         FrameContext frame{};
         if (!gfx_.BeginFrame(frame)) {
+            if (!options.noUi) {
+                ImGui::EndFrame();
+            }
             exitCode = kExitRuntimeError;
             break;
         }
@@ -135,15 +150,6 @@ int App::Run(const CliOptions& options, const SampleRegistry& registry) {
         }
 
         if (!options.noUi) {
-            imgui_.BeginFrame();
-            if (currentSample_) {
-                DrawActiveSampleOverlay(registry);
-                currentSample_->OnGui(gfx_);
-            } else {
-                if (const auto selected = bootMenu_.DrawGui(registry, gfx_, timer_)) {
-                    pendingTransition_ = TransitionToSample{ *selected };
-                }
-            }
             imgui_.Render(frame.cmdList, frame.backBufferRtv);
         }
 

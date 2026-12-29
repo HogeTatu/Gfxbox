@@ -604,6 +604,13 @@ bool MeshletSample::CreateFrameAndStatsResources(GfxContext& gfx) {
     return true;
 }
 
+bool MeshletSample::SetIcosphereSubdivision(GfxContext& gfx, uint32_t subdivisions) {
+    const uint32_t clamped = std::clamp<uint32_t>(subdivisions, 1u, 6u);
+    icosphereSubdiv_ = static_cast<int>(clamped);
+    pendingSubdiv_ = icosphereSubdiv_;
+    return LoadProceduralIcosphere(gfx, clamped, false);
+}
+
 bool MeshletSample::LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivisions, bool resetCamera) {
     const std::string key = "procedural:icosphere:" + std::to_string(subdivisions);
     auto it = meshletCache_.find(key);
@@ -726,6 +733,7 @@ bool MeshletSample::UploadMeshletsToGpu(GfxContext& gfx, const MeshletBuildResul
     totalVertices_ = static_cast<uint32_t>(built.vertices.size());
     totalTriangles_ = built.totalTriangles;
     totalMeshlets_ = static_cast<uint32_t>(built.meshlets.size());
+    statsRecorded_.fill(false);
     statsVisibleMeshlets_ = totalMeshlets_;
     statsFrustumCulled_ = 0;
     statsBackfaceCulled_ = 0;
@@ -1021,7 +1029,7 @@ void MeshletSample::OnGui(GfxContext& gfx) {
         ImGui::Text("Active: %s", activeModelLabel_.c_str());
 
         if (ImGui::SliderInt("Icosphere Subdiv", &pendingSubdiv_, 1, 6)) {
-            if (pendingSubdiv_ != icosphereSubdiv_ && !usingExternalModel_) {
+            if (!usingExternalModel_ && pendingSubdiv_ != icosphereSubdiv_) {
                 icosphereSubdiv_ = pendingSubdiv_;
                 LoadProceduralIcosphere(gfx, static_cast<uint32_t>(icosphereSubdiv_), false);
             }
@@ -1031,9 +1039,6 @@ void MeshletSample::OnGui(GfxContext& gfx) {
                 icosphereSubdiv_ = pendingSubdiv_;
                 LoadProceduralIcosphere(gfx, static_cast<uint32_t>(icosphereSubdiv_), true);
             }
-        } else if (pendingSubdiv_ != icosphereSubdiv_) {
-            icosphereSubdiv_ = pendingSubdiv_;
-            LoadProceduralIcosphere(gfx, static_cast<uint32_t>(icosphereSubdiv_), false);
         }
 
         ImGui::Separator();

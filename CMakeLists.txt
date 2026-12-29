@@ -204,6 +204,7 @@ gfxbox_copy_dxc_runtime(gfxbox_tests)
 # --- Automated Test Suite ---
 add_test(NAME unit.core_and_cli COMMAND gfxbox_tests --suite unit)
 add_test(NAME shader.compile_all COMMAND gfxbox_tests --suite shaders)
+add_test(NAME d3d12.meshlet_subdiv_rebuild COMMAND gfxbox_tests --suite d3d12)
 
 add_test(NAME cli.help COMMAND gfxbox --help)
 set_tests_properties(cli.help PROPERTIES PASS_REGULAR_EXPRESSION "--sample")
