@@ -368,6 +368,8 @@ void RunShaderTests() {
     std::printf("[PASS] Shader compilation tests completed.\n");
 }
 
+void VerifyPngFile(const std::filesystem::path& pngPath, bool expectNonUniform);
+
 void RunD3D12RegressionTests() {
     using namespace gfxbox;
 
@@ -433,6 +435,7 @@ void RunD3D12RegressionTests() {
     }
 
     // Exercise Meshlet <-> Traditional path switch and GpuPassProfiler readback.
+    const std::filesystem::path tradShot = std::filesystem::path("artifacts") / "test_traditional_meshlet.png";
     sample.SetRenderPath(MeshletSample::RenderPath::Traditional);
     for (uint32_t i = 0; i < 4; ++i) {
         window.PollEvents();
@@ -448,12 +451,16 @@ void RunD3D12RegressionTests() {
         sample.OnUpdate(frame);
         sample.OnRender(gfx, frame);
         imgui.Render(frame.cmdList, frame.backBufferRtv);
-        GFX_EXPECT(gfx.EndFrame(false));
+        std::string capErr;
+        GFX_EXPECT(gfx.EndFrame(false, (i == 3) ? &tradShot : nullptr, &capErr));
     }
     GFX_EXPECT(sample.Profiler().IsPipelineStatsSupported());
     GFX_EXPECT(sample.Profiler().Metrics(0).valid);
     GFX_EXPECT(sample.Profiler().Metrics(0).iaPrimitives > 0);
     GFX_EXPECT(sample.Profiler().Metrics(0).cInvocations > 0);
+    // Catch transposed-matrix / frustum-clipping regressions: a centered sphere retains ~50% front-facing tris.
+    GFX_EXPECT(sample.Profiler().Metrics(0).cPrimitives > sample.Profiler().Metrics(0).iaPrimitives / 4u);
+    VerifyPngFile(tradShot, true);
 
     gfx.WaitForGpuIdle();
     sample.OnShutdown(gfx);
@@ -501,6 +508,7 @@ void RunD3D12RegressionTests() {
         }
         GFX_EXPECT(lodSample.Profiler().Metrics(1).valid);
         GFX_EXPECT(lodSample.Profiler().Metrics(1).iaPrimitives == lodSample.OriginalTriangles());
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).cPrimitives > lodSample.Profiler().Metrics(1).iaPrimitives / 4u);
 
         gfx.WaitForGpuIdle();
         lodSample.OnShutdown(gfx);

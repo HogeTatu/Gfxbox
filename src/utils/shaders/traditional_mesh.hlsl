@@ -1,6 +1,6 @@
 struct TraditionalSceneCB {
-    float4x4 viewProj;
-    float4x4 world;
+    row_major float4x4 viewProj;
+    row_major float4x4 world;
     float4 cameraPos;
     uint wireframeMode;
     uint pad0;
