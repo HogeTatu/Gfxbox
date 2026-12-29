@@ -52,6 +52,10 @@ add_library(gfxbox_core STATIC
     src/samples/meshlet_lod/cluster_lod_builder.cpp
     src/samples/meshlet_lod/meshlet_lod_sample.h
     src/samples/meshlet_lod/meshlet_lod_sample.cpp
+    src/samples/impostor/impostor_math.h
+    src/samples/impostor/impostor_math.cpp
+    src/samples/impostor/impostor_sample.h
+    src/samples/impostor/impostor_sample.cpp
 )
 
 # Opt-in utilities for experiments that choose to use them (kept separate from thin core).
@@ -236,6 +240,101 @@ gfxbox_register_shader(
     PROFILE "ps_6_0"
 )
 
+gfxbox_stage_shader_file(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_common.hlsli"
+    DEST_REL "impostor/impostor_common.hlsli"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_bake.hlsl"
+    DEST_REL "impostor/impostor_bake.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_bake.hlsl"
+    DEST_REL "impostor/impostor_bake.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_preprocess.hlsl"
+    DEST_REL "impostor/impostor_preprocess.hlsl"
+    ENTRY "CSDilation"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_preprocess.hlsl"
+    DEST_REL "impostor/impostor_preprocess.hlsl"
+    ENTRY "CSExtract8Strips"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_mesh.hlsl"
+    DEST_REL "impostor/impostor_mesh.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_mesh.hlsl"
+    DEST_REL "impostor/impostor_mesh.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_mesh.hlsl"
+    DEST_REL "impostor/impostor_mesh.hlsl"
+    ENTRY "PSOverdraw"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_card.hlsl"
+    DEST_REL "impostor/impostor_card.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_card.hlsl"
+    DEST_REL "impostor/impostor_card.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_card.hlsl"
+    DEST_REL "impostor/impostor_card.hlsl"
+    ENTRY "PSMainDepthOut"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_card.hlsl"
+    DEST_REL "impostor/impostor_card.hlsl"
+    ENTRY "PSOverdraw"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_card.hlsl"
+    DEST_REL "impostor/impostor_card.hlsl"
+    ENTRY "PSDepthOnly"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_overlay.hlsl"
+    DEST_REL "impostor/impostor_overlay.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_overlay.hlsl"
+    DEST_REL "impostor/impostor_overlay.hlsl"
+    ENTRY "PSAtlasPreview"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/impostor/impostor_overlay.hlsl"
+    DEST_REL "impostor/impostor_overlay.hlsl"
+    ENTRY "PSOverdrawResolve"
+    PROFILE "ps_6_0"
+)
+
 add_executable(gfxbox WIN32
     src/main.cpp
 )
@@ -282,6 +381,9 @@ set_tests_properties(cli.list_meshlet PROPERTIES PASS_REGULAR_EXPRESSION "meshle
 add_test(NAME cli.list_meshlet_lod COMMAND gfxbox --list)
 set_tests_properties(cli.list_meshlet_lod PROPERTIES PASS_REGULAR_EXPRESSION "meshlet_lod")
 
+add_test(NAME cli.list_impostor COMMAND gfxbox --list)
+set_tests_properties(cli.list_impostor PROPERTIES PASS_REGULAR_EXPRESSION "impostor")
+
 add_test(NAME cli.invalid_sample COMMAND gfxbox --sample does_not_exist)
 set_tests_properties(cli.invalid_sample PROPERTIES WILL_FAIL TRUE)
 
@@ -316,3 +418,4 @@ gfxbox_add_sample_smoke_test(ID clear_color EXPECT_NON_UNIFORM OFF)
 gfxbox_add_sample_smoke_test(ID hello_triangle EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID meshlet EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID meshlet_lod EXPECT_NON_UNIFORM ON)
+gfxbox_add_sample_smoke_test(ID impostor EXPECT_NON_UNIFORM ON)

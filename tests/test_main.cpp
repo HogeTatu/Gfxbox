@@ -7,6 +7,8 @@
 #include "core/screen_capture.h"
 #include "core/shader_compiler.h"
 #include "core/window.h"
+#include "samples/impostor/impostor_math.h"
+#include "samples/impostor/impostor_sample.h"
 #include "samples/meshlet/meshlet_builder.h"
 #include "samples/meshlet/meshlet_sample.h"
 #include "samples/meshlet_lod/cluster_lod_builder.h"
@@ -136,11 +138,13 @@ void RunUnitTests() {
         GFX_EXPECT(registry.Find("hello_triangle") != nullptr);
         GFX_EXPECT(registry.Find("meshlet") != nullptr);
         GFX_EXPECT(registry.Find("meshlet_lod") != nullptr);
+        GFX_EXPECT(registry.Find("impostor") != nullptr);
         GFX_EXPECT(registry.Find("does_not_exist") == nullptr);
         GFX_EXPECT(registry.Create("clear_color") != nullptr);
         GFX_EXPECT(registry.Create("hello_triangle") != nullptr);
         GFX_EXPECT(registry.Create("meshlet") != nullptr);
         GFX_EXPECT(registry.Create("meshlet_lod") != nullptr);
+        GFX_EXPECT(registry.Create("impostor") != nullptr);
 
         SampleEntry dup{};
         dup.info.id = "clear_color";
@@ -332,6 +336,79 @@ void RunUnitTests() {
         }
     }
 
+    // 12. Octahedral / Hemi-Octahedral round-trip & 8-Strip pack/unpack/union & procedural trees
+    {
+        const DirectX::XMFLOAT3 octDirs[] = {
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, -1.0f, 0.0f },
+            { 1.0f, 0.0f, 0.0f },
+            { -1.0f, 0.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+            { 0.0f, 0.0f, -1.0f },
+            { 0.57735f, 0.57735f, 0.57735f },
+            { -0.57735f, -0.57735f, 0.57735f },
+            { 0.3f, -0.8f, -0.52f },
+        };
+        for (const auto& raw : octDirs) {
+            const float len = std::sqrt(raw.x * raw.x + raw.y * raw.y + raw.z * raw.z);
+            const DirectX::XMFLOAT3 d{ raw.x / len, raw.y / len, raw.z / len };
+            const DirectX::XMFLOAT2 uv = OctahedralEncode(d);
+            const DirectX::XMFLOAT3 back = OctahedralDecode(uv);
+            const float err = std::abs(d.x - back.x) + std::abs(d.y - back.y) + std::abs(d.z - back.z);
+            GFX_EXPECT(err < 1e-4f);
+        }
+
+        const DirectX::XMFLOAT3 hemiDirs[] = {
+            { 0.0f, 1.0f, 0.0f },
+            { 1.0f, 0.0f, 0.0f },
+            { -1.0f, 0.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+            { 0.0f, 0.0f, -1.0f },
+            { 0.57735f, 0.57735f, 0.57735f },
+            { -0.4f, 0.7f, 0.59f },
+        };
+        for (const auto& raw : hemiDirs) {
+            const float len = std::sqrt(raw.x * raw.x + raw.y * raw.y + raw.z * raw.z);
+            const DirectX::XMFLOAT3 d{ raw.x / len, raw.y / len, raw.z / len };
+            const DirectX::XMFLOAT2 uv = HemiOctahedralEncode(d);
+            const DirectX::XMFLOAT3 back = HemiOctahedralDecode(uv);
+            const float err = std::abs(d.x - back.x) + std::abs(d.y - back.y) + std::abs(d.z - back.z);
+            GFX_EXPECT(err < 1e-4f);
+        }
+
+        std::array<StripBounds4Bit, kImpostorStripCount> strips{};
+        strips[0] = { 2, 13 };
+        strips[1] = { kEmptyStripMinQ, kEmptyStripMaxQ };
+        strips[2] = { 7, 8 };
+        strips[3] = { 0, 15 };
+        strips[4] = { 6, 9 };
+        strips[5] = { 7, 7 };
+        strips[6] = { kEmptyStripMinQ, kEmptyStripMaxQ };
+        strips[7] = { 4, 10 };
+
+        const Packed8Strips packed = Pack8Strips(strips);
+        const auto unpacked = Unpack8Strips(packed);
+        for (size_t i = 0; i < kImpostorStripCount; ++i) {
+            GFX_EXPECT(unpacked[i].minQ == strips[i].minQ);
+            GFX_EXPECT(unpacked[i].maxQ == strips[i].maxQ);
+        }
+
+        const StripBounds4Bit u1 = UnionStripBounds({ kEmptyStripMinQ, kEmptyStripMaxQ }, { 4, 9 });
+        GFX_EXPECT(!u1.IsEmpty() && u1.minQ == 4 && u1.maxQ == 9);
+        const StripBounds4Bit u2 = UnionStripBounds({ 3, 7 }, { 5, 12 });
+        GFX_EXPECT(!u2.IsEmpty() && u2.minQ == 3 && u2.maxQ == 12);
+        const StripBounds4Bit u3 = UnionStripBounds({ kEmptyStripMinQ, kEmptyStripMaxQ }, { kEmptyStripMinQ, kEmptyStripMaxQ });
+        GFX_EXPECT(u3.IsEmpty());
+
+        const ColoredMeshData palm = GenerateProceduralPalmTree();
+        GFX_EXPECT(!palm.vertices.empty() && palm.indices.size() >= 300);
+        for (uint32_t idx : palm.indices) GFX_EXPECT(idx < palm.vertices.size());
+
+        const ColoredMeshData conifer = GenerateProceduralConiferTree();
+        GFX_EXPECT(!conifer.vertices.empty() && conifer.indices.size() >= 300);
+        for (uint32_t idx : conifer.indices) GFX_EXPECT(idx < conifer.vertices.size());
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -363,6 +440,21 @@ void RunShaderTests() {
         { "meshlet_lod/frustum_lines.hlsl", "PSMain", "ps_6_0" },
         { "utils/traditional_mesh.hlsl", "VSMain", "vs_6_0" },
         { "utils/traditional_mesh.hlsl", "PSMain", "ps_6_0" },
+        { "impostor/impostor_bake.hlsl", "VSMain", "vs_6_0" },
+        { "impostor/impostor_bake.hlsl", "PSMain", "ps_6_0" },
+        { "impostor/impostor_preprocess.hlsl", "CSDilation", "cs_6_0" },
+        { "impostor/impostor_preprocess.hlsl", "CSExtract8Strips", "cs_6_0" },
+        { "impostor/impostor_mesh.hlsl", "VSMain", "vs_6_0" },
+        { "impostor/impostor_mesh.hlsl", "PSMain", "ps_6_0" },
+        { "impostor/impostor_mesh.hlsl", "PSOverdraw", "ps_6_0" },
+        { "impostor/impostor_card.hlsl", "VSMain", "vs_6_0" },
+        { "impostor/impostor_card.hlsl", "PSMain", "ps_6_0" },
+        { "impostor/impostor_card.hlsl", "PSMainDepthOut", "ps_6_0" },
+        { "impostor/impostor_card.hlsl", "PSOverdraw", "ps_6_0" },
+        { "impostor/impostor_card.hlsl", "PSDepthOnly", "ps_6_0" },
+        { "impostor/impostor_overlay.hlsl", "VSMain", "vs_6_0" },
+        { "impostor/impostor_overlay.hlsl", "PSAtlasPreview", "ps_6_0" },
+        { "impostor/impostor_overlay.hlsl", "PSOverdrawResolve", "ps_6_0" },
     };
 
     for (const auto& target : kTargets) {
@@ -632,6 +724,85 @@ void RunD3D12RegressionTests() {
 
         gfx.WaitForGpuIdle();
         lodSample.OnShutdown(gfx);
+    }
+
+    // Exercise ImpostorSample: GPU bake, 8-Strip vs 1-Quad PSInvocations savings, overdraw, atlas preview, and grid.
+    {
+        ImpostorSample imp;
+        GFX_EXPECT(imp.OnInit(gfx));
+        imp.OnResize(gfx, 800, 450);
+
+        auto renderImpFrames = [&](uint32_t count, const std::filesystem::path* shotPath = nullptr) {
+            for (uint32_t i = 0; i < count; ++i) {
+                window.PollEvents();
+                timer.Tick();
+                imgui.BeginFrame();
+                imp.OnGui(gfx);
+
+                FrameContext frame{};
+                GFX_EXPECT(gfx.BeginFrame(frame));
+                frame.deltaSeconds = timer.DeltaSeconds();
+                frame.elapsedSeconds = timer.ElapsedSeconds();
+                frame.sampleFrameCount = i;
+                imp.OnUpdate(frame);
+                imp.OnRender(gfx, frame);
+                imgui.Render(frame.cmdList, frame.backBufferRtv);
+                std::string capErr;
+                const bool take = (shotPath != nullptr && i + 1 == count);
+                GFX_EXPECT(gfx.EndFrame(false, take ? shotPath : nullptr, &capErr));
+            }
+        };
+
+        // 1. Overdraw on 1 Quad (captures full empty-pixel fragment waste)
+        const std::filesystem::path odQuadShot = std::filesystem::path("artifacts") / "test_impostor_overdraw_quad.png";
+        imp.SetRenderPath(ImpostorSample::RenderPath::HemiOctahedral);
+        imp.SetCardGeometryMode(ImpostorSample::CardGeomMode::Quad);
+        imp.SetVizMode(ImpostorSample::VizMode::Overdraw);
+        renderImpFrames(4, &odQuadShot);
+        const uint64_t psQuad = imp.Profiler().Metrics(1).psInvocations;
+        GFX_EXPECT(psQuad > 0);
+        VerifyPngFile(odQuadShot, true);
+
+        // 2. Overdraw on 8-Strip Silhouette (must execute significantly fewer PS invocations!)
+        const std::filesystem::path odStripShot = std::filesystem::path("artifacts") / "test_impostor_overdraw_8strip.png";
+        imp.SetCardGeometryMode(ImpostorSample::CardGeomMode::EightStrip);
+        imp.SetVizMode(ImpostorSample::VizMode::Overdraw);
+        renderImpFrames(4, &odStripShot);
+        const uint64_t psStrip = imp.Profiler().Metrics(1).psInvocations;
+        GFX_EXPECT(psStrip > 0);
+        GFX_EXPECT(psStrip < psQuad);
+        std::printf("[IMPOSTOR] Overdraw PSInvocations: 1-Quad=%llu vs 8-Strip=%llu (%.1f%% saved)\n",
+            static_cast<unsigned long long>(psQuad),
+            static_cast<unsigned long long>(psStrip),
+            ComputeReductionPercent(static_cast<double>(psStrip), static_cast<double>(psQuad)));
+        VerifyPngFile(odStripShot, true);
+
+        // 3. 8-Strip Wireframe screenshot
+        const std::filesystem::path wireShot = std::filesystem::path("artifacts") / "test_impostor_8strip_wire.png";
+        imp.SetVizMode(ImpostorSample::VizMode::Wireframe);
+        renderImpFrames(3, &wireShot);
+        VerifyPngFile(wireShot, true);
+
+        // 4. Atlas Preview with 8-Strip overlay
+        const std::filesystem::path atlasShot = std::filesystem::path("artifacts") / "test_impostor_atlas.png";
+        imp.SetVizMode(ImpostorSample::VizMode::AtlasPreview);
+        imp.SetAtlasChannel(0);
+        renderImpFrames(3, &atlasShot);
+        VerifyPngFile(atlasShot, true);
+
+        // 5. Full Octahedral + Depth Parallax + Shaded + 4x4 Forest Grid with Random Y Rotation
+        imp.SetRenderPath(ImpostorSample::RenderPath::FullOctahedral);
+        imp.SetBlendMode(ImpostorSample::BlendMode::ThreeFrameParallax);
+        imp.SetVizMode(ImpostorSample::VizMode::Shaded);
+        GFX_EXPECT(imp.SetGridConfig(gfx, 4u, 1.5f, true));
+        renderImpFrames(3, nullptr);
+
+        // 6. Original Mesh baseline
+        imp.SetRenderPath(ImpostorSample::RenderPath::OriginalMesh);
+        renderImpFrames(3, nullptr);
+
+        gfx.WaitForGpuIdle();
+        imp.OnShutdown(gfx);
     }
 
     imgui.Shutdown();

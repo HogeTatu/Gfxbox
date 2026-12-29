@@ -278,18 +278,20 @@ void DrawGpuAbCompareUi(
 
     ImGui::Spacing();
 
-    const bool disableCapture = !desc.pathASupported || bench.IsRunning();
-    ImGui::BeginDisabled(disableCapture);
-    if (ImGui::Button("Capture A/B (Same Camera)")) {
-        bench.Start(desc.currentPathIndex, profiler);
+    if (!desc.hideCaptureButton) {
+        const bool disableCapture = !desc.pathASupported || bench.IsRunning();
+        ImGui::BeginDisabled(disableCapture);
+        if (ImGui::Button("Capture A/B (Same Camera)")) {
+            bench.Start(desc.currentPathIndex, profiler);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(bench.IsRunning() || (!bench.snapshotA.valid && !bench.snapshotB.valid));
+        if (ImGui::SmallButton("Clear")) {
+            bench.ClearSnapshots();
+        }
+        ImGui::EndDisabled();
     }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(bench.IsRunning() || (!bench.snapshotA.valid && !bench.snapshotB.valid));
-    if (ImGui::SmallButton("Clear")) {
-        bench.ClearSnapshots();
-    }
-    ImGui::EndDisabled();
 
     if (bench.IsRunning()) {
         ImGui::ProgressBar(bench.Progress01(), ImVec2(-FLT_MIN, 0.0f), "Capturing A/B...");
@@ -379,10 +381,16 @@ void DrawGpuAbCompareUi(
         // Row 4: Shader Invocations
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
-        ImGui::TextUnformatted(desc.showComputeSubPass ? "Shader (CS+MS/VS)" : "Shader (AS+MS/VS)");
+        if (desc.vsOnlyComparison) {
+            ImGui::TextUnformatted("VS Invocations");
+        } else {
+            ImGui::TextUnformatted(desc.showComputeSubPass ? "Shader (CS+MS/VS)" : "Shader (AS+MS/VS)");
+        }
         ImGui::TableSetColumnIndex(1);
         if (!snapA.valid) {
             ImGui::TextDisabled("-");
+        } else if (desc.vsOnlyComparison) {
+            cellU64(true, snapA.vsInvocations);
         } else if (!profiler.IsMeshShaderStatsSupported()) {
             if (desc.showComputeSubPass) {
                 ImGui::Text("CS %llu", static_cast<unsigned long long>(snapA.csInvocations));
@@ -396,14 +404,31 @@ void DrawGpuAbCompareUi(
         ImGui::TableSetColumnIndex(2);
         cellU64(snapB.valid, snapB.vsInvocations);
         ImGui::TableSetColumnIndex(3);
-        if (bothValid && profiler.IsMeshShaderStatsSupported()) {
+        if (bothValid && desc.vsOnlyComparison) {
+            FormatDeltaCell(static_cast<double>(snapA.vsInvocations), static_cast<double>(snapB.vsInvocations), false);
+        } else if (bothValid && profiler.IsMeshShaderStatsSupported()) {
             const uint64_t aSh = snapA.csInvocations + snapA.asInvocations + snapA.msInvocations;
             FormatDeltaCell(static_cast<double>(aSh), static_cast<double>(snapB.vsInvocations), false);
         } else {
             ImGui::TextDisabled("-");
         }
 
-        // Row 5: GPU Geometry Time (ms)
+        // Row 5: Pixel Shader Invocations (PSInvocations)
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted("PS Invocations");
+        ImGui::TableSetColumnIndex(1);
+        cellU64(snapA.valid, snapA.psInvocations);
+        ImGui::TableSetColumnIndex(2);
+        cellU64(snapB.valid, snapB.psInvocations);
+        ImGui::TableSetColumnIndex(3);
+        if (bothValid) {
+            FormatDeltaCell(static_cast<double>(snapA.psInvocations), static_cast<double>(snapB.psInvocations), false);
+        } else {
+            ImGui::TextDisabled("-");
+        }
+
+        // Row 6: GPU Geometry Time (ms)
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         ImGui::TextUnformatted("GPU Time (ms)");

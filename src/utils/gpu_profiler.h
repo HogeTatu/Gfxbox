@@ -90,6 +90,8 @@ struct GpuAbUiDesc {
     const char* pathBLabel = "Traditional (VS+IB)";
     bool pathASupported = true;
     bool showComputeSubPass = false;
+    bool vsOnlyComparison = false;
+    bool hideCaptureButton = false;
     uint32_t currentPathIndex = 0;
     uint64_t liveCameraHash = 0;
 };
