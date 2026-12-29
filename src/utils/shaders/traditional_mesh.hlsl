@@ -1,6 +1,10 @@
+struct GpuInstanceData {
+    row_major float4x4 world;
+    float4 worldBoundsSphere;
+};
+
 struct TraditionalSceneCB {
     row_major float4x4 viewProj;
-    row_major float4x4 world;
     float4 cameraPos;
     uint wireframeMode;
     uint pad0;
@@ -9,6 +13,7 @@ struct TraditionalSceneCB {
 };
 
 ConstantBuffer<TraditionalSceneCB> gScene : register(b0);
+StructuredBuffer<GpuInstanceData> gInstances : register(t0);
 
 struct VSInput {
     float3 position : POSITION;
@@ -21,9 +26,10 @@ struct VSOutput {
     float3 worldNormal : TEXCOORD1;
 };
 
-VSOutput VSMain(VSInput input) {
-    float4 worldPos = mul(float4(input.position, 1.0f), gScene.world);
-    float3 worldNormal = normalize(mul(float4(input.normal, 0.0f), gScene.world).xyz);
+VSOutput VSMain(VSInput input, uint instanceId : SV_InstanceID) {
+    GpuInstanceData inst = gInstances[instanceId];
+    float4 worldPos = mul(float4(input.position, 1.0f), inst.world);
+    float3 worldNormal = normalize(mul(float4(input.normal, 0.0f), inst.world).xyz);
 
     VSOutput outV;
     outV.position = mul(worldPos, gScene.viewProj);

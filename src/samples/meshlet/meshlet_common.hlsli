@@ -11,18 +11,23 @@
 #define VIZ_PRIMITIVE_ID 2
 #define VIZ_WIREFRAME    3
 
+struct GpuInstanceData {
+    row_major float4x4 world;
+    float4 worldBoundsSphere;
+};
+
 struct SceneCB {
     row_major float4x4 viewProj;
-    row_major float4x4 world;
     float4 cameraPos;
     float4 cullCameraPos;
     float4 cullFrustumPlanes[6];
     uint meshletCount;
+    uint instanceCount;
     uint vizMode;
     uint enableFrustumCull;
     uint enableBackfaceCull;
     uint wireframeUseMeshletColor;
-    float3 pad0;
+    uint2 pad0;
 };
 
 struct GpuVertex {
@@ -47,6 +52,7 @@ struct GpuMeshletBounds {
 };
 
 struct MeshPayload {
+    uint instanceId;
     uint meshletIndices[MESHLET_AS_GROUP_SIZE];
 };
 

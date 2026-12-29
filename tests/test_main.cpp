@@ -14,6 +14,7 @@
 #include "samples/register_samples.h"
 #include "utils/camera.h"
 #include "utils/gpu_profiler.h"
+#include "utils/grid_instances.h"
 #include "utils/mesh_loader.h"
 
 #include <Windows.h>
@@ -304,6 +305,33 @@ void RunUnitTests() {
         GFX_EXPECT(std::abs(delta.speedupRatio - 4.0) < 1e-6);
     }
 
+    // 11. BuildGridInstances placement and bounding sphere checks
+    {
+        const GridLayoutResult g1 = BuildGridInstances(1, 1.5f, { 0.0f, 0.0f, 0.0f }, 1.0f);
+        GFX_EXPECT(g1.gridSize == 1u);
+        GFX_EXPECT(g1.instances.size() == 1u);
+        GFX_EXPECT(std::abs(g1.boundsRadius - 1.0f) < 1e-5f);
+        GFX_EXPECT(std::abs(g1.instances[0].world._41) < 1e-6f);
+        GFX_EXPECT(std::abs(g1.instances[0].world._42) < 1e-6f);
+        GFX_EXPECT(std::abs(g1.instances[0].world._43) < 1e-6f);
+
+        const GridLayoutResult g4 = BuildGridInstances(4, 2.0f, { 0.0f, 0.0f, 0.0f }, 1.0f);
+        GFX_EXPECT(g4.gridSize == 4u);
+        GFX_EXPECT(g4.instances.size() == 16u);
+        // step = 1.0 * 2.0 * 2.0 = 4.0 -> halfSpan = 0.5 * 3 * 4.0 = 6.0 -> centers at {-6, -2, +2, +6}
+        GFX_EXPECT(std::abs(g4.instances.front().world._41 - (-6.0f)) < 1e-5f);
+        GFX_EXPECT(std::abs(g4.instances.front().world._43 - (-6.0f)) < 1e-5f);
+        GFX_EXPECT(std::abs(g4.instances.back().world._41 - 6.0f) < 1e-5f);
+        GFX_EXPECT(std::abs(g4.instances.back().world._43 - 6.0f) < 1e-5f);
+        for (const GpuInstanceData& inst : g4.instances) {
+            const float dx = inst.worldBoundsSphere.x - g4.boundsCenter.x;
+            const float dy = inst.worldBoundsSphere.y - g4.boundsCenter.y;
+            const float dz = inst.worldBoundsSphere.z - g4.boundsCenter.z;
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            GFX_EXPECT(dist + inst.worldBoundsSphere.w <= g4.boundsRadius + 1e-4f);
+        }
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -328,6 +356,7 @@ void RunShaderTests() {
         { "meshlet/frustum_lines.hlsl", "VSMain", "vs_6_0" },
         { "meshlet/frustum_lines.hlsl", "PSMain", "ps_6_0" },
         { "meshlet_lod/meshlet_lod_cull.hlsl", "CSMain", "cs_6_5" },
+        { "meshlet_lod/meshlet_lod_cull.hlsl", "CSFinalizeIndirectArgs", "cs_6_5" },
         { "meshlet_lod/meshlet_lod_render.hlsl", "MSMain", "ms_6_5" },
         { "meshlet_lod/meshlet_lod_render.hlsl", "PSMain", "ps_6_5" },
         { "meshlet_lod/frustum_lines.hlsl", "VSMain", "vs_6_0" },
@@ -462,6 +491,53 @@ void RunD3D12RegressionTests() {
     GFX_EXPECT(sample.Profiler().Metrics(0).cPrimitives > sample.Profiler().Metrics(0).iaPrimitives / 4u);
     VerifyPngFile(tradShot, true);
 
+    // Exercise N x N grid instancing (4x4 = 16 instances) in both Traditional and Meshlet paths.
+    {
+        GFX_EXPECT(sample.SetGridConfig(gfx, 4u, 1.5f));
+        GFX_EXPECT(sample.InstanceCount() == 16u);
+        for (uint32_t i = 0; i < 4; ++i) {
+            window.PollEvents();
+            timer.Tick();
+            imgui.BeginFrame();
+            sample.OnGui(gfx);
+
+            FrameContext frame{};
+            GFX_EXPECT(gfx.BeginFrame(frame));
+            frame.deltaSeconds = timer.DeltaSeconds();
+            frame.elapsedSeconds = timer.ElapsedSeconds();
+            frame.sampleFrameCount = 20 + i;
+            sample.OnUpdate(frame);
+            sample.OnRender(gfx, frame);
+            imgui.Render(frame.cmdList, frame.backBufferRtv);
+            GFX_EXPECT(gfx.EndFrame(false));
+        }
+        GFX_EXPECT(sample.Profiler().Metrics(0).valid);
+        GFX_EXPECT(sample.Profiler().Metrics(0).iaPrimitives == static_cast<uint64_t>(sample.TotalTriangles()) * 16ull);
+        GFX_EXPECT(sample.Profiler().Metrics(0).cPrimitives > 0);
+
+        const std::filesystem::path gridShot = std::filesystem::path("artifacts") / "test_grid_meshlet.png";
+        sample.SetRenderPath(MeshletSample::RenderPath::Meshlet);
+        for (uint32_t i = 0; i < 4; ++i) {
+            window.PollEvents();
+            timer.Tick();
+            imgui.BeginFrame();
+            sample.OnGui(gfx);
+
+            FrameContext frame{};
+            GFX_EXPECT(gfx.BeginFrame(frame));
+            frame.deltaSeconds = timer.DeltaSeconds();
+            frame.elapsedSeconds = timer.ElapsedSeconds();
+            frame.sampleFrameCount = 24 + i;
+            sample.OnUpdate(frame);
+            sample.OnRender(gfx, frame);
+            imgui.Render(frame.cmdList, frame.backBufferRtv);
+            std::string capErr;
+            GFX_EXPECT(gfx.EndFrame(false, (i == 3) ? &gridShot : nullptr, &capErr));
+        }
+        GFX_EXPECT(sample.Profiler().Metrics(0).valid);
+        VerifyPngFile(gridShot, true);
+    }
+
     gfx.WaitForGpuIdle();
     sample.OnShutdown(gfx);
 
@@ -509,6 +585,50 @@ void RunD3D12RegressionTests() {
         GFX_EXPECT(lodSample.Profiler().Metrics(1).valid);
         GFX_EXPECT(lodSample.Profiler().Metrics(1).iaPrimitives == lodSample.OriginalTriangles());
         GFX_EXPECT(lodSample.Profiler().Metrics(1).cPrimitives > lodSample.Profiler().Metrics(1).iaPrimitives / 4u);
+
+        // Exercise N x N grid instancing (4x4 = 16 instances) on MeshletLodSample.
+        GFX_EXPECT(lodSample.SetGridConfig(gfx, 4u, 1.5f));
+        GFX_EXPECT(lodSample.InstanceCount() == 16u);
+        for (uint32_t i = 0; i < 4; ++i) {
+            window.PollEvents();
+            timer.Tick();
+            imgui.BeginFrame();
+            lodSample.OnGui(gfx);
+
+            FrameContext frame{};
+            GFX_EXPECT(gfx.BeginFrame(frame));
+            frame.deltaSeconds = timer.DeltaSeconds();
+            frame.elapsedSeconds = timer.ElapsedSeconds();
+            frame.sampleFrameCount = 8 + i;
+            lodSample.OnUpdate(frame);
+            lodSample.OnRender(gfx, frame);
+            imgui.Render(frame.cmdList, frame.backBufferRtv);
+            GFX_EXPECT(gfx.EndFrame(false));
+        }
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).valid);
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).iaPrimitives == static_cast<uint64_t>(lodSample.OriginalTriangles()) * 16ull);
+
+        const std::filesystem::path gridLodShot = std::filesystem::path("artifacts") / "test_grid_meshlet_lod.png";
+        lodSample.SetRenderPath(MeshletLodSample::RenderPath::ClusterLod);
+        for (uint32_t i = 0; i < 4; ++i) {
+            window.PollEvents();
+            timer.Tick();
+            imgui.BeginFrame();
+            lodSample.OnGui(gfx);
+
+            FrameContext frame{};
+            GFX_EXPECT(gfx.BeginFrame(frame));
+            frame.deltaSeconds = timer.DeltaSeconds();
+            frame.elapsedSeconds = timer.ElapsedSeconds();
+            frame.sampleFrameCount = 12 + i;
+            lodSample.OnUpdate(frame);
+            lodSample.OnRender(gfx, frame);
+            imgui.Render(frame.cmdList, frame.backBufferRtv);
+            std::string capErr;
+            GFX_EXPECT(gfx.EndFrame(false, (i == 3) ? &gridLodShot : nullptr, &capErr));
+        }
+        GFX_EXPECT(lodSample.Profiler().Metrics(1).valid);
+        VerifyPngFile(gridLodShot, true);
 
         gfx.WaitForGpuIdle();
         lodSample.OnShutdown(gfx);

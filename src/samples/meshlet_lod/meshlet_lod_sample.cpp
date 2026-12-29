@@ -45,7 +45,6 @@ struct MeshRenderPsoStream {
 
 struct LodSceneConstantsGpu {
     XMFLOAT4X4 viewProj;
-    XMFLOAT4X4 world;
     XMFLOAT4 cameraPos;
     XMFLOAT4 cullCameraPos;
     XMFLOAT4 cullFrustumPlanes[6];
@@ -54,6 +53,7 @@ struct LodSceneConstantsGpu {
     float screenHeight;
     float errorThresholdPx;
     uint32_t totalClusterCount;
+    uint32_t instanceCount;
     uint32_t maxLodLevel;
     int32_t forceLodLevel;
     uint32_t vizMode;
@@ -61,19 +61,21 @@ struct LodSceneConstantsGpu {
     uint32_t enableBackfaceCull;
     uint32_t wireframeColorMode;
     uint32_t maxVisibleClusters;
+    uint32_t pad0[3];
 };
+static_assert(sizeof(LodSceneConstantsGpu) == 256);
 constexpr UINT64 kLodSceneCbAlignedSize = (sizeof(LodSceneConstantsGpu) + 255ull) & ~255ull;
 constexpr UINT64 kStatsByteSize = 160ull;
+constexpr uint32_t kMaxVisibleClustersCap = 1048576u; // 1M clusters (~8 MB UAV)
 
 struct TraditionalSceneConstantsGpu {
     XMFLOAT4X4 viewProj;
-    XMFLOAT4X4 world;
     XMFLOAT4 cameraPos;
     uint32_t wireframeMode;
     uint32_t pad[3];
 };
+static_assert(sizeof(TraditionalSceneConstantsGpu) == 96);
 constexpr UINT64 kTraditionalCbAlignedSize = (sizeof(TraditionalSceneConstantsGpu) + 255ull) & ~255ull;
-static_assert(sizeof(TraditionalSceneConstantsGpu) == 160);
 
 struct FrustumLineConstants {
     XMFLOAT4X4 viewProj;
@@ -237,6 +239,7 @@ void MeshletLodSample::OnShutdown(GfxContext& /*gfx*/) {
     indirectArgsBuffer_.Reset();
 
     visibleClustersBuffer_.Reset();
+    instanceBuffer_.Reset();
     packedTriangleBuffer_.Reset();
     meshletVertexBuffer_.Reset();
     cullDataBuffer_.Reset();
@@ -256,6 +259,7 @@ void MeshletLodSample::OnShutdown(GfxContext& /*gfx*/) {
     meshWireframePso_.Reset();
     meshSolidPso_.Reset();
     meshRootSig_.Reset();
+    finalizeIndirectPso_.Reset();
     cullPso_.Reset();
     cullRootSig_.Reset();
 
@@ -293,7 +297,7 @@ bool MeshletLodSample::CheckMeshShaderSupport(GfxContext& gfx) {
 bool MeshletLodSample::BuildPipelines(GfxContext& gfx) {
     ShaderCompiler compiler;
 
-    // 1. Compute culling shader (cs_6_5)
+    // 1. Compute culling shaders (cs_6_5)
     ShaderCompileDesc csDesc{};
     csDesc.sourcePath = "meshlet_lod/meshlet_lod_cull.hlsl";
     csDesc.entryPoint = "CSMain";
@@ -301,6 +305,16 @@ bool MeshletLodSample::BuildPipelines(GfxContext& gfx) {
     const ShaderCompileResult csRes = compiler.CompileFromFile(csDesc);
     if (!csRes.success) {
         shaderError_ = csRes.errorMessage;
+        return false;
+    }
+
+    ShaderCompileDesc finalizeCsDesc{};
+    finalizeCsDesc.sourcePath = "meshlet_lod/meshlet_lod_cull.hlsl";
+    finalizeCsDesc.entryPoint = "CSFinalizeIndirectArgs";
+    finalizeCsDesc.targetProfile = "cs_6_5";
+    const ShaderCompileResult finalizeCsRes = compiler.CompileFromFile(finalizeCsDesc);
+    if (!finalizeCsRes.success) {
+        shaderError_ = finalizeCsRes.errorMessage;
         return false;
     }
 
@@ -325,21 +339,21 @@ bool MeshletLodSample::BuildPipelines(GfxContext& gfx) {
         return false;
     }
 
-    // Compute Root Signature: b0 (CBV), t0..t1 (SRVs), u0..u2 (UAVs)
-    D3D12_ROOT_PARAMETER cullParams[6]{};
+    // Compute Root Signature: b0 (CBV), t0..t2 (SRVs), u0..u2 (UAVs)
+    D3D12_ROOT_PARAMETER cullParams[7]{};
     cullParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     cullParams[0].Descriptor.ShaderRegister = 0;
     cullParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    for (UINT i = 0; i < 2; ++i) {
+    for (UINT i = 0; i < 3; ++i) {
         cullParams[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         cullParams[1 + i].Descriptor.ShaderRegister = i;
         cullParams[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
     for (UINT i = 0; i < 3; ++i) {
-        cullParams[3 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        cullParams[3 + i].Descriptor.ShaderRegister = i;
-        cullParams[3 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        cullParams[4 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        cullParams[4 + i].Descriptor.ShaderRegister = i;
+        cullParams[4 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
 
     D3D12_ROOT_SIGNATURE_DESC cullRsDesc{};
@@ -372,13 +386,20 @@ bool MeshletLodSample::BuildPipelines(GfxContext& gfx) {
         return false;
     }
 
-    // Mesh Render Root Signature: b0 (CBV), t0..t4 (SRVs)
-    D3D12_ROOT_PARAMETER meshParams[6]{};
+    computePsoDesc.CS = { finalizeCsRes.bytecode->GetBufferPointer(), finalizeCsRes.bytecode->GetBufferSize() };
+    ComPtr<ID3D12PipelineState> newFinalizePso;
+    if (FAILED(gfx.Device()->CreateComputePipelineState(&computePsoDesc, IID_PPV_ARGS(&newFinalizePso)))) {
+        shaderError_ = "CreateComputePipelineState failed (CSFinalizeIndirectArgs).";
+        return false;
+    }
+
+    // Mesh Render Root Signature: b0 (CBV), t0..t6 (SRVs)
+    D3D12_ROOT_PARAMETER meshParams[8]{};
     meshParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     meshParams[0].Descriptor.ShaderRegister = 0;
     meshParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    for (UINT i = 0; i < 5; ++i) {
+    for (UINT i = 0; i < 7; ++i) {
         meshParams[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         meshParams[1 + i].Descriptor.ShaderRegister = i;
         meshParams[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -477,6 +498,7 @@ bool MeshletLodSample::BuildPipelines(GfxContext& gfx) {
 
     cullRootSig_ = std::move(newCullRootSig);
     cullPso_ = std::move(newCullPso);
+    finalizeIndirectPso_ = std::move(newFinalizePso);
     meshRootSig_ = std::move(newMeshRootSig);
     meshSolidPso_ = std::move(newSolidPso);
     meshWireframePso_ = std::move(newWirePso);
@@ -507,15 +529,20 @@ bool MeshletLodSample::BuildTraditionalPipelines(GfxContext& gfx) {
         return false;
     }
 
-    D3D12_ROOT_PARAMETER rootParam{};
-    rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParam.Descriptor.ShaderRegister = 0;
-    rootParam.Descriptor.RegisterSpace = 0;
-    rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_PARAMETER rootParams[2]{};
+    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParams[0].Descriptor.ShaderRegister = 0;
+    rootParams[0].Descriptor.RegisterSpace = 0;
+    rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    rootParams[1].Descriptor.ShaderRegister = 0;
+    rootParams[1].Descriptor.RegisterSpace = 0;
+    rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = 1;
-    rsDesc.pParameters = &rootParam;
+    rsDesc.NumParameters = _countof(rootParams);
+    rsDesc.pParameters = rootParams;
     rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
     ComPtr<ID3DBlob> sigBlob;
@@ -833,6 +860,90 @@ bool MeshletLodSample::CreateFrameAndStatsResources(GfxContext& gfx) {
     return true;
 }
 
+bool MeshletLodSample::SetGridConfig(GfxContext& gfx, uint32_t gridSize, float spacing) {
+    gridSize_ = static_cast<int>(std::clamp(gridSize, kMinGridSize, kMaxGridSize));
+    gridSpacing_ = std::clamp(spacing, kMinGridSpacing, kMaxGridSpacing);
+    return RebuildInstanceAndVisibilityBuffers(gfx, true);
+}
+
+bool MeshletLodSample::RebuildInstanceAndVisibilityBuffers(GfxContext& gfx, bool updateCameraClipPlanes) {
+    const GridLayoutResult grid = BuildGridInstances(
+        static_cast<uint32_t>(gridSize_),
+        gridSpacing_,
+        activeBoundsCenter_,
+        activeBoundsRadius_
+    );
+
+    gfx.WaitForGpuIdle();
+
+    if (!CreateDefaultBufferWithUpload(gfx, grid.instances.data(),
+            grid.instances.size() * sizeof(GpuInstanceData),
+            D3D12_RESOURCE_STATE_GENERIC_READ, instanceBuffer_)) {
+        return false;
+    }
+
+    instanceCount_ = static_cast<uint32_t>(grid.instances.size());
+    gridBoundsCenter_ = grid.boundsCenter;
+    gridBoundsRadius_ = grid.boundsRadius;
+
+    const uint64_t desiredVisible = std::clamp<uint64_t>(
+        static_cast<uint64_t>(totalClusters_) * instanceCount_,
+        1ull,
+        static_cast<uint64_t>(kMaxVisibleClustersCap)
+    );
+    const uint32_t targetMaxVisible = static_cast<uint32_t>(desiredVisible);
+
+    if (!visibleClustersBuffer_ || targetMaxVisible != maxVisibleClusters_) {
+        visibleClustersBuffer_.Reset();
+        D3D12_HEAP_PROPERTIES defaultHeap{};
+        defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC visDesc{};
+        visDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        visDesc.Width = static_cast<UINT64>(targetMaxVisible) * 8ull; // sizeof(VisibleClusterItem) == 8
+        visDesc.Height = 1;
+        visDesc.DepthOrArraySize = 1;
+        visDesc.MipLevels = 1;
+        visDesc.SampleDesc.Count = 1;
+        visDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        visDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        if (FAILED(gfx.Device()->CreateCommittedResource(
+                &defaultHeap,
+                D3D12_HEAP_FLAG_NONE,
+                &visDesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                nullptr,
+                IID_PPV_ARGS(&visibleClustersBuffer_)))) {
+            return false;
+        }
+        visibleClustersState_ = D3D12_RESOURCE_STATE_COMMON;
+        maxVisibleClusters_ = targetMaxVisible;
+    }
+
+    if (updateCameraClipPlanes) {
+        const float minFar = std::max(50.0f, gridBoundsRadius_ * 120.0f);
+        if (camera_.FarZ() < minFar) {
+            camera_.SetClipPlanes(camera_.NearZ(), minFar);
+        }
+    }
+
+    statsRecorded_.fill(false);
+    statsCutClusters_ = 0;
+    statsVisibleClusters_ = 0;
+    statsVisibleTriangles_ = 0;
+    statsFrustumCulled_ = 0;
+    statsBackfaceCulled_ = 0;
+    statsOverflowClusters_ = 0;
+    statsInstancesCulled_ = 0;
+    statsLodClusters_.fill(0);
+    statsLodTriangles_.fill(0);
+
+    gpuProfiler_.ResetHistory();
+    abBenchmark_.ClearSnapshots();
+    liveSnapshot_ = {};
+    return true;
+}
+
 bool MeshletLodSample::LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivisions, bool resetCamera) {
     const std::string key = "procedural:icosphere:" + std::to_string(subdivisions);
     auto it = memoryCache_.find(key);
@@ -862,8 +973,13 @@ bool MeshletLodSample::LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivi
     buildThreadsUsed_ = cached.lodData.workerThreadsUsed;
     modelError_.clear();
 
+    if (!RebuildInstanceAndVisibilityBuffers(gfx, true)) {
+        modelError_ = "Failed to allocate grid instance/visibility buffers.";
+        return false;
+    }
+
     if (resetCamera) {
-        camera_.FrameBounds(activeBoundsCenter_, activeBoundsRadius_);
+        camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
         SnapFrozenCamera();
     }
     return true;
@@ -941,8 +1057,13 @@ bool MeshletLodSample::LoadExternalModel(
     buildThreadsUsed_ = cached.lodData.workerThreadsUsed;
     modelError_.clear();
 
+    if (!RebuildInstanceAndVisibilityBuffers(gfx, true)) {
+        modelError_ = "Failed to allocate grid instance/visibility buffers.";
+        return false;
+    }
+
     if (resetCamera) {
-        camera_.FrameBounds(activeBoundsCenter_, activeBoundsRadius_);
+        camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
         SnapFrozenCamera();
     }
     return true;
@@ -988,28 +1109,6 @@ bool MeshletLodSample::UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodDa
     }
 
     visibleClustersBuffer_.Reset();
-    D3D12_HEAP_PROPERTIES defaultHeap{};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC visDesc{};
-    visDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    visDesc.Width = data.clusters.size() * sizeof(uint32_t);
-    visDesc.Height = 1;
-    visDesc.DepthOrArraySize = 1;
-    visDesc.MipLevels = 1;
-    visDesc.SampleDesc.Count = 1;
-    visDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    visDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-    if (FAILED(gfx.Device()->CreateCommittedResource(
-            &defaultHeap,
-            D3D12_HEAP_FLAG_NONE,
-            &visDesc,
-            D3D12_RESOURCE_STATE_COMMON,
-            nullptr,
-            IID_PPV_ARGS(&visibleClustersBuffer_)))) {
-        return false;
-    }
-    visibleClustersState_ = D3D12_RESOURCE_STATE_COMMON;
 
     originalTriangles_ = data.originalTriangleCount;
     originalIndexCount_ = static_cast<uint32_t>(data.indices.size());
@@ -1026,6 +1125,8 @@ bool MeshletLodSample::UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodDa
     statsVisibleTriangles_ = 0;
     statsFrustumCulled_ = 0;
     statsBackfaceCulled_ = 0;
+    statsOverflowClusters_ = 0;
+    statsInstancesCulled_ = 0;
     statsLodClusters_.fill(0);
     statsLodTriangles_.fill(0);
 
@@ -1159,6 +1260,8 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
                 statsLodClusters_[l] = s[5 + l];
                 statsLodTriangles_[l] = s[21 + l];
             }
+            statsOverflowClusters_ = s[37];
+            statsInstancesCulled_ = s[38];
             const D3D12_RANGE emptyWrite{ 0, 0 };
             statsReadbackBuffers_[fi]->Unmap(0, &emptyWrite);
         }
@@ -1183,7 +1286,6 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
     }
 
     const XMMATRIX viewProj = camera_.ViewProjectionMatrix();
-    const XMMATRIX world = XMMatrixIdentity();
     const XMFLOAT3 camPos = camera_.Position();
 
     if (renderPath_ == RenderPath::ClusterLod && meshShaderSupported_) {
@@ -1197,7 +1299,6 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
         {
             LodSceneConstantsGpu cb{};
             XMStoreFloat4x4(&cb.viewProj, viewProj);
-            XMStoreFloat4x4(&cb.world, world);
             cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
             cb.cullCameraPos = { evalCamPos.x, evalCamPos.y, evalCamPos.z, 1.0f };
             for (size_t p = 0; p < 6; ++p) {
@@ -1208,13 +1309,14 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
             cb.screenHeight = static_cast<float>(std::max<uint32_t>(1, frame.height));
             cb.errorThresholdPx = errorThresholdPx_;
             cb.totalClusterCount = totalClusters_;
+            cb.instanceCount = instanceCount_;
             cb.maxLodLevel = maxLodLevel_;
             cb.forceLodLevel = forceLodEnabled_ ? forcedLodLevel_ : -1;
             cb.vizMode = static_cast<uint32_t>(vizMode_);
             cb.enableFrustumCull = enableFrustumCull_ ? 1u : 0u;
             cb.enableBackfaceCull = enableBackfaceCull_ ? 1u : 0u;
             cb.wireframeColorMode = static_cast<uint32_t>(wireframeColorMode_);
-            cb.maxVisibleClusters = totalClusters_;
+            cb.maxVisibleClusters = maxVisibleClusters_;
 
             void* mapped = nullptr;
             const D3D12_RANGE emptyRead{ 0, 0 };
@@ -1250,7 +1352,7 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
             transition(visibleClustersBuffer_.Get(), visibleClustersState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
-        if (totalClusters_ > 0 && visibleClustersBuffer_) {
+        if (totalClusters_ > 0 && instanceCount_ > 0 && instanceBuffer_ && visibleClustersBuffer_) {
             gpuProfiler_.BeginPass(frame.cmdList, fi, 0);
 
             frame.cmdList->SetComputeRootSignature(cullRootSig_.Get());
@@ -1258,17 +1360,32 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
             frame.cmdList->SetComputeRootConstantBufferView(0, sceneConstantBuffers_[fi]->GetGPUVirtualAddress());
             frame.cmdList->SetComputeRootShaderResourceView(1, clusterBuffer_->GetGPUVirtualAddress());
             frame.cmdList->SetComputeRootShaderResourceView(2, cullDataBuffer_->GetGPUVirtualAddress());
-            frame.cmdList->SetComputeRootUnorderedAccessView(3, visibleClustersBuffer_->GetGPUVirtualAddress());
-            frame.cmdList->SetComputeRootUnorderedAccessView(4, indirectArgsBuffer_->GetGPUVirtualAddress());
-            frame.cmdList->SetComputeRootUnorderedAccessView(5, statsBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootShaderResourceView(3, instanceBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootUnorderedAccessView(4, visibleClustersBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootUnorderedAccessView(5, indirectArgsBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetComputeRootUnorderedAccessView(6, statsBuffer_->GetGPUVirtualAddress());
 
-            const UINT csGroups = (totalClusters_ + 63u) / 64u;
-            frame.cmdList->Dispatch(csGroups, 1, 1);
+            const UINT csGroupsX = (totalClusters_ + 63u) / 64u;
+            frame.cmdList->Dispatch(csGroupsX, instanceCount_, 1);
+
+            D3D12_RESOURCE_BARRIER uavBarriers[2]{};
+            uavBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uavBarriers[0].UAV.pResource = indirectArgsBuffer_.Get();
+            uavBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uavBarriers[1].UAV.pResource = statsBuffer_.Get();
+            frame.cmdList->ResourceBarrier(2, uavBarriers);
+
+            frame.cmdList->SetPipelineState(finalizeIndirectPso_.Get());
+            frame.cmdList->Dispatch(1, 1, 1);
 
             gpuProfiler_.EndPass(frame.cmdList, fi, 0);
         }
 
-        transition(indirectArgsBuffer_.Get(), indirectArgsState_, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        transition(
+            indirectArgsBuffer_.Get(),
+            indirectArgsState_,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        );
         if (visibleClustersBuffer_) {
             transition(visibleClustersBuffer_.Get(), visibleClustersState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -1298,7 +1415,8 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
     frame.cmdList->OMSetRenderTargets(1, &frame.backBufferRtv, FALSE, &dsv);
 
     if (renderPath_ == RenderPath::ClusterLod && meshShaderSupported_) {
-        if (totalClusters_ > 0 && visibleClustersBuffer_ && commandSignature_) {
+        if (totalClusters_ > 0 && instanceCount_ > 0 && instanceBuffer_ &&
+            visibleClustersBuffer_ && commandSignature_) {
             gpuProfiler_.BeginPass(frame.cmdList, fi, 1);
 
             ID3D12PipelineState* pso = (vizMode_ == VizMode::Wireframe)
@@ -1313,6 +1431,8 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
             frame.cmdList->SetGraphicsRootShaderResourceView(3, meshletVertexBuffer_->GetGPUVirtualAddress());
             frame.cmdList->SetGraphicsRootShaderResourceView(4, packedTriangleBuffer_->GetGPUVirtualAddress());
             frame.cmdList->SetGraphicsRootShaderResourceView(5, visibleClustersBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(6, instanceBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(7, indirectArgsBuffer_->GetGPUVirtualAddress());
 
             frame.cmdList->ExecuteIndirect(
                 commandSignature_.Get(),
@@ -1325,10 +1445,10 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
 
             gpuProfiler_.EndPass(frame.cmdList, fi, 1);
         }
-    } else if (originalIndexCount_ > 0 && traditionalRootSig_ && traditionalSolidPso_) {
+    } else if (originalIndexCount_ > 0 && instanceCount_ > 0 && instanceBuffer_ &&
+               traditionalRootSig_ && traditionalSolidPso_) {
         TraditionalSceneConstantsGpu cb{};
         XMStoreFloat4x4(&cb.viewProj, viewProj);
-        XMStoreFloat4x4(&cb.world, world);
         cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
         cb.wireframeMode = (vizMode_ == VizMode::Wireframe) ? 1u : 0u;
 
@@ -1356,12 +1476,13 @@ void MeshletLodSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) 
         frame.cmdList->SetGraphicsRootSignature(traditionalRootSig_.Get());
         frame.cmdList->SetPipelineState(pso);
         frame.cmdList->SetGraphicsRootConstantBufferView(0, traditionalConstantBuffers_[fi]->GetGPUVirtualAddress());
+        frame.cmdList->SetGraphicsRootShaderResourceView(1, instanceBuffer_->GetGPUVirtualAddress());
         frame.cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         frame.cmdList->IASetVertexBuffers(0, 1, &vbv);
         frame.cmdList->IASetIndexBuffer(&ibv);
 
         gpuProfiler_.BeginPass(frame.cmdList, fi, 1);
-        frame.cmdList->DrawIndexedInstanced(originalIndexCount_, 1, 0, 0, 0);
+        frame.cmdList->DrawIndexedInstanced(originalIndexCount_, instanceCount_, 0, 0, 0);
         gpuProfiler_.EndPass(frame.cmdList, fi, 1);
     }
 
@@ -1491,7 +1612,9 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
         }
         ImGui::EndDisabled();
         if (isTraditional) {
-            ImGui::TextDisabled("Traditional (VS+IB) always draws full LOD0 (%u tris).", originalTriangles_);
+            const uint64_t sceneTris = static_cast<uint64_t>(originalTriangles_) * instanceCount_;
+            ImGui::TextDisabled("Traditional (VS+IB) always draws full LOD0 (%llu tris).",
+                static_cast<unsigned long long>(sceneTris));
         }
     }
 
@@ -1529,10 +1652,36 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
         }
         ImGui::SameLine();
         if (ImGui::Button("Reset")) {
-            camera_.FrameBounds(activeBoundsCenter_, activeBoundsRadius_);
+            camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
             if (freezeLodCamera_) {
                 SnapFrozenCamera();
             }
+        }
+    }
+
+    // 4.5 Grid Instancing (N x N)
+    if (ImGui::CollapsingHeader("Grid Instancing", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool gridChanged = false;
+        ImGui::BeginDisabled(abBenchmark_.IsRunning());
+        if (ImGui::SliderInt("Grid Size (N x N)", &gridSize_,
+                static_cast<int>(kMinGridSize), static_cast<int>(kMaxGridSize))) {
+            gridChanged = true;
+        }
+        if (ImGui::SliderFloat("Instance Spacing", &gridSpacing_, kMinGridSpacing, kMaxGridSpacing, "%.2fx")) {
+            gridChanged = true;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Text("Instances: %ux%u = %u", gridSize_, gridSize_, instanceCount_);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Frame Grid")) {
+            camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
+            if (freezeLodCamera_) {
+                SnapFrozenCamera();
+            }
+        }
+        if (gridChanged) {
+            RebuildInstanceAndVisibilityBuffers(gfx, true);
         }
     }
 
@@ -1605,8 +1754,21 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
 
     // 6. Statistics, A/B Compare & Per-LOD Breakdown
     if (ImGui::CollapsingHeader("Statistics & A/B Compare", ImGuiTreeNodeFlags_DefaultOpen)) {
-        ImGui::Text("Original Tris: %u  |  DAG Clusters: %u (LOD 0..%u)",
+        const uint64_t totalSceneTris = static_cast<uint64_t>(originalTriangles_) * instanceCount_;
+        const uint64_t drawnTris = (renderPath_ == RenderPath::ClusterLod)
+            ? static_cast<uint64_t>(statsVisibleTriangles_)
+            : totalSceneTris;
+        const float triPct = (totalSceneTris > 0)
+            ? (static_cast<float>(drawnTris) / static_cast<float>(totalSceneTris)) * 100.0f
+            : 0.0f;
+
+        ImGui::Text("Base Tris: %u  |  DAG Clusters: %u (LOD 0..%u)",
             originalTriangles_, totalClusters_, maxLodLevel_);
+        ImGui::Text("Scene (%u inst): %llu Tris  |  Drawn: %llu (%.2f%%)",
+            instanceCount_,
+            static_cast<unsigned long long>(totalSceneTris),
+            static_cast<unsigned long long>(drawnTris),
+            triPct);
         if (loadedFromDiskCache_) {
             ImGui::TextDisabled("DAG loaded from disk cache (%s)",
                 ClusterLodBuilder::MakeCachePath(activeExternalPath_).filename().string().c_str());
@@ -1615,12 +1777,16 @@ void MeshletLodSample::OnGui(GfxContext& gfx) {
         }
 
         if (!isTraditional) {
-            const float triPct = (originalTriangles_ > 0)
-                ? (static_cast<float>(statsVisibleTriangles_) / static_cast<float>(originalTriangles_)) * 100.0f
-                : 0.0f;
-            ImGui::Text("DAG Cut: %u  |  Visible Meshlets: %u", statsCutClusters_, statsVisibleClusters_);
-            ImGui::Text("Rendered Tris: %u (%.1f%% of orig)", statsVisibleTriangles_, triPct);
-            ImGui::Text("Culled - Frustum: %u  |  Backface: %u", statsFrustumCulled_, statsBackfaceCulled_);
+            ImGui::Text("DAG Cut: %u  |  Visible Meshlets: %u / %u",
+                statsCutClusters_, statsVisibleClusters_, maxVisibleClusters_);
+            ImGui::Text("Inst Frustum Culled: %u / %u  |  Cluster F: %u  B: %u",
+                statsInstancesCulled_, instanceCount_, statsFrustumCulled_, statsBackfaceCulled_);
+            if (statsOverflowClusters_ > 0) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
+                ImGui::TextWrapped("WARNING: Visible cluster buffer saturated (+%u clusters dropped).",
+                    statsOverflowClusters_);
+                ImGui::PopStyleColor();
+            }
         }
 
         ImGui::Separator();

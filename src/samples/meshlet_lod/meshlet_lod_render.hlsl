@@ -5,7 +5,9 @@ StructuredBuffer<LodGpuVertex> gVertices : register(t0);
 StructuredBuffer<LodGpuCluster> gClusters : register(t1);
 StructuredBuffer<uint> gMeshletVertices : register(t2);
 StructuredBuffer<uint> gPackedTriangles : register(t3);
-StructuredBuffer<uint> gVisibleClusters : register(t4);
+StructuredBuffer<VisibleClusterItem> gVisibleClusters : register(t4);
+StructuredBuffer<LodGpuInstanceData> gInstances : register(t5);
+ByteAddressBuffer gIndirectInfo : register(t6);
 
 struct MSOutput {
     float4 position : SV_POSITION;
@@ -24,20 +26,34 @@ struct MSPrimitive {
 [outputtopology("triangle")]
 void MSMain(
     uint gtid : SV_GroupThreadID,
-    uint gid : SV_GroupID,
+    uint3 gid : SV_GroupID,
     out vertices MSOutput verts[LOD_MAX_VERTICES],
     out indices uint3 tris[LOD_MAX_TRIANGLES],
     out primitives MSPrimitive prims[LOD_MAX_TRIANGLES]) {
-    uint clusterId = gVisibleClusters[gid];
-    LodGpuCluster c = gClusters[clusterId];
+    uint groupX = gIndirectInfo.Load(0);
+    uint visibleCount = gIndirectInfo.Load(12);
+    uint linearIdx = gid.y * groupX + gid.x;
+    bool validGroup = (linearIdx < visibleCount);
 
-    SetMeshOutputCounts(c.vertexCount, c.triangleCount);
+    VisibleClusterItem item = (VisibleClusterItem)0;
+    LodGpuCluster c = (LodGpuCluster)0;
+    LodGpuInstanceData inst = (LodGpuInstanceData)0;
 
-    if (gtid < c.vertexCount) {
+    if (validGroup) {
+        item = gVisibleClusters[linearIdx];
+        c = gClusters[item.clusterId];
+        inst = gInstances[item.instanceId];
+    }
+
+    uint vertCount = validGroup ? c.vertexCount : 0u;
+    uint triCount = validGroup ? c.triangleCount : 0u;
+    SetMeshOutputCounts(vertCount, triCount);
+
+    if (gtid < vertCount) {
         uint vertexIndex = gMeshletVertices[c.vertexOffset + gtid];
         LodGpuVertex v = gVertices[vertexIndex];
-        float4 worldPos = mul(float4(v.position, 1.0f), gScene.world);
-        float3 worldNormal = normalize(mul(float4(v.normal, 0.0f), gScene.world).xyz);
+        float4 worldPos = mul(float4(v.position, 1.0f), inst.world);
+        float3 worldNormal = normalize(mul(float4(v.normal, 0.0f), inst.world).xyz);
 
         MSOutput outV;
         outV.position = mul(worldPos, gScene.viewProj);
@@ -46,7 +62,7 @@ void MSMain(
         verts[gtid] = outV;
     }
 
-    if (gtid < c.triangleCount) {
+    if (gtid < triCount) {
         uint packed = gPackedTriangles[c.triangleOffset + gtid];
         tris[gtid] = uint3(
             packed & 0xFFu,
@@ -55,7 +71,7 @@ void MSMain(
         );
 
         MSPrimitive p;
-        p.clusterId = clusterId;
+        p.clusterId = item.clusterId;
         p.lodLevel = c.lodLevel;
         p.groupId = c.groupId;
         p.primId = gtid;

@@ -13,9 +13,18 @@
 #define LOD_VIZ_GROUP_ID   3
 #define LOD_VIZ_WIREFRAME  4
 
+struct LodGpuInstanceData {
+    row_major float4x4 world;
+    float4 worldBoundsSphere;
+};
+
+struct VisibleClusterItem {
+    uint instanceId;
+    uint clusterId;
+};
+
 struct LodSceneCB {
     row_major float4x4 viewProj;
-    row_major float4x4 world;
     float4 cameraPos;
     float4 cullCameraPos;
     float4 cullFrustumPlanes[6];
@@ -24,6 +33,7 @@ struct LodSceneCB {
     float screenHeight;
     float errorThresholdPx;
     uint totalClusterCount;
+    uint instanceCount;
     uint maxLodLevel;
     int forceLodLevel;
     uint vizMode;
@@ -31,6 +41,7 @@ struct LodSceneCB {
     uint enableBackfaceCull;
     uint wireframeColorMode;
     uint maxVisibleClusters;
+    uint3 pad0;
 };
 
 struct LodGpuVertex {

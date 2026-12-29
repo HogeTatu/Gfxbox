@@ -5,6 +5,7 @@
 #include "samples/meshlet/meshlet_builder.h"
 #include "utils/camera.h"
 #include "utils/gpu_profiler.h"
+#include "utils/grid_instances.h"
 #include "utils/mesh_loader.h"
 
 #include <d3d12.h>
@@ -34,9 +35,12 @@ public:
     void OnGui(GfxContext& gfx) override;
 
     bool SetIcosphereSubdivision(GfxContext& gfx, uint32_t subdivisions);
+    bool SetGridConfig(GfxContext& gfx, uint32_t gridSize, float spacing);
     void SetRenderPath(RenderPath path);
     RenderPath ActiveRenderPath() const { return renderPath_; }
     const GpuPassProfiler& Profiler() const { return gpuProfiler_; }
+    uint32_t InstanceCount() const { return instanceCount_; }
+    uint32_t TotalTriangles() const { return totalTriangles_; }
 
 private:
     static constexpr uint32_t kMaxFrames = 2;
@@ -67,6 +71,7 @@ private:
     bool LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivisions, bool resetCamera);
     bool LoadExternalModel(GfxContext& gfx, const std::filesystem::path& path, bool resetCamera);
     bool UploadMeshletsToGpu(GfxContext& gfx, const MeshletBuildResult& built);
+    bool RebuildInstanceBuffer(GfxContext& gfx, bool updateCameraClipPlanes);
     void RefreshExternalModelList();
     void SnapCullingCamera();
     GpuPathSnapshot BuildLiveSnapshot() const;
@@ -104,6 +109,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> meshletVertexBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> packedTriangleBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> boundsBuffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> instanceBuffer_;
 
     // Per-frame constant buffers & culling stats buffers
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxFrames> sceneConstantBuffers_{};
@@ -135,6 +141,12 @@ private:
     std::string activeModelLabel_;
     DirectX::XMFLOAT3 activeBoundsCenter_{ 0.0f, 0.0f, 0.0f };
     float activeBoundsRadius_ = 1.0f;
+    DirectX::XMFLOAT3 gridBoundsCenter_{ 0.0f, 0.0f, 0.0f };
+    float gridBoundsRadius_ = 1.0f;
+
+    int gridSize_ = static_cast<int>(kMinGridSize);
+    float gridSpacing_ = 1.5f;
+    uint32_t instanceCount_ = 1;
 
     uint32_t totalVertices_ = 0;
     uint32_t totalIndices_ = 0;
@@ -146,6 +158,7 @@ private:
     uint32_t statsFrustumCulled_ = 0;
     uint32_t statsBackfaceCulled_ = 0;
     uint32_t statsVisibleTriangles_ = 0;
+    uint32_t statsInstancesCulled_ = 0;
 
     std::vector<std::filesystem::path> externalModelPaths_;
     int selectedExternalIndex_ = -1;

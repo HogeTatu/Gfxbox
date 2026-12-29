@@ -6,6 +6,7 @@ StructuredBuffer<GpuMeshlet> gMeshlets : register(t1);
 StructuredBuffer<uint> gMeshletVertices : register(t2);
 StructuredBuffer<uint> gPackedTriangles : register(t3);
 StructuredBuffer<GpuMeshletBounds> gBounds : register(t4);
+StructuredBuffer<GpuInstanceData> gInstances : register(t5);
 RWByteAddressBuffer gStats : register(u0);
 
 groupshared MeshPayload s_payload;
@@ -13,13 +14,36 @@ groupshared uint s_visibleCount;
 groupshared uint s_frustumCulled;
 groupshared uint s_backfaceCulled;
 groupshared uint s_visibleTriangles;
+groupshared uint s_instVisible;
 
-bool IsVisible(uint meshletId, out bool culledByFrustum, out bool culledByBackface) {
+bool IsInstanceFrustumVisible(uint instanceId) {
+    if (instanceId >= gScene.instanceCount) {
+        return false;
+    }
+    if (gScene.enableFrustumCull == 0) {
+        return true;
+    }
+    float4 sphere = gInstances[instanceId].worldBoundsSphere;
+    [unroll]
+    for (uint p = 0; p < 6; ++p) {
+        float4 plane = gScene.cullFrustumPlanes[p];
+        if (dot(plane.xyz, sphere.xyz) + plane.w < -sphere.w) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsVisible(
+    uint meshletId,
+    row_major float4x4 instWorld,
+    out bool culledByFrustum,
+    out bool culledByBackface) {
     culledByFrustum = false;
     culledByBackface = false;
 
     GpuMeshletBounds b = gBounds[meshletId];
-    float3 worldCenter = mul(float4(b.center, 1.0f), gScene.world).xyz;
+    float3 worldCenter = mul(float4(b.center, 1.0f), instWorld).xyz;
 
     if (gScene.enableFrustumCull != 0) {
         [unroll]
@@ -34,8 +58,8 @@ bool IsVisible(uint meshletId, out bool culledByFrustum, out bool culledByBackfa
     }
 
     if (gScene.enableBackfaceCull != 0 && b.coneCutoff < 1.0f) {
-        float3 worldApex = mul(float4(b.coneApex, 1.0f), gScene.world).xyz;
-        float3 worldAxis = normalize(mul(float4(b.coneAxis, 0.0f), gScene.world).xyz);
+        float3 worldApex = mul(float4(b.coneApex, 1.0f), instWorld).xyz;
+        float3 worldAxis = normalize(mul(float4(b.coneAxis, 0.0f), instWorld).xyz);
         float3 viewVec = worldApex - gScene.cullCameraPos.xyz;
         float distSq = dot(viewVec, viewVec);
         if (distSq > 1e-8f) {
@@ -51,24 +75,35 @@ bool IsVisible(uint meshletId, out bool culledByFrustum, out bool culledByBackfa
 }
 
 [numthreads(MESHLET_AS_GROUP_SIZE, 1, 1)]
-void ASMain(uint gtid : SV_GroupThreadID, uint dtid : SV_DispatchThreadID) {
+void ASMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint3 dtid : SV_DispatchThreadID) {
+    uint instanceId = gid.y;
+    uint meshletId = dtid.x;
+
     if (gtid == 0) {
         s_visibleCount = 0;
         s_frustumCulled = 0;
         s_backfaceCulled = 0;
         s_visibleTriangles = 0;
+        s_payload.instanceId = instanceId;
+        s_instVisible = IsInstanceFrustumVisible(instanceId) ? 1u : 0u;
+        if (s_instVisible == 0 && gid.x == 0 && instanceId < gScene.instanceCount) {
+            uint prev = 0;
+            gStats.InterlockedAdd(16, 1, prev);
+            gStats.InterlockedAdd(4, gScene.meshletCount, prev);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (dtid < gScene.meshletCount) {
+    if (s_instVisible != 0 && meshletId < gScene.meshletCount) {
         bool culledFrustum = false;
         bool culledBackface = false;
-        if (IsVisible(dtid, culledFrustum, culledBackface)) {
+        row_major float4x4 instWorld = gInstances[instanceId].world;
+        if (IsVisible(meshletId, instWorld, culledFrustum, culledBackface)) {
             uint slot = 0;
             InterlockedAdd(s_visibleCount, 1, slot);
-            s_payload.meshletIndices[slot] = dtid;
+            s_payload.meshletIndices[slot] = meshletId;
             uint dummyTri = 0;
-            InterlockedAdd(s_visibleTriangles, gMeshlets[dtid].triangleCount, dummyTri);
+            InterlockedAdd(s_visibleTriangles, gMeshlets[meshletId].triangleCount, dummyTri);
         } else if (culledFrustum) {
             uint dummy = 0;
             InterlockedAdd(s_frustumCulled, 1, dummy);
@@ -80,7 +115,7 @@ void ASMain(uint gtid : SV_GroupThreadID, uint dtid : SV_DispatchThreadID) {
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (gtid == 0) {
+    if (gtid == 0 && s_instVisible != 0) {
         if (s_visibleCount > 0) {
             uint prev = 0;
             gStats.InterlockedAdd(0, s_visibleCount, prev);
@@ -124,14 +159,15 @@ void MSMain(
     out primitives MSPrimitive prims[MESHLET_MAX_TRIANGLES]) {
     uint meshletId = payload.meshletIndices[gid];
     GpuMeshlet m = gMeshlets[meshletId];
+    row_major float4x4 instWorld = gInstances[payload.instanceId].world;
 
     SetMeshOutputCounts(m.vertexCount, m.triangleCount);
 
     if (gtid < m.vertexCount) {
         uint vertexIndex = gMeshletVertices[m.vertexOffset + gtid];
         GpuVertex v = gVertices[vertexIndex];
-        float4 worldPos = mul(float4(v.position, 1.0f), gScene.world);
-        float3 worldNormal = normalize(mul(float4(v.normal, 0.0f), gScene.world).xyz);
+        float4 worldPos = mul(float4(v.position, 1.0f), instWorld);
+        float3 worldNormal = normalize(mul(float4(v.normal, 0.0f), instWorld).xyz);
 
         MSOutput outV;
         outV.position = mul(worldPos, gScene.viewProj);

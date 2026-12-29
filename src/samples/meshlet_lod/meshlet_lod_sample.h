@@ -5,6 +5,7 @@
 #include "samples/meshlet_lod/cluster_lod_builder.h"
 #include "utils/camera.h"
 #include "utils/gpu_profiler.h"
+#include "utils/grid_instances.h"
 #include "utils/mesh_loader.h"
 
 #include <d3d12.h>
@@ -33,10 +34,12 @@ public:
     void OnRender(GfxContext& gfx, const FrameContext& frame) override;
     void OnGui(GfxContext& gfx) override;
 
+    bool SetGridConfig(GfxContext& gfx, uint32_t gridSize, float spacing);
     void SetRenderPath(RenderPath path);
     RenderPath ActiveRenderPath() const { return renderPath_; }
     const GpuPassProfiler& Profiler() const { return gpuProfiler_; }
     uint32_t OriginalTriangles() const { return originalTriangles_; }
+    uint32_t InstanceCount() const { return instanceCount_; }
 
 private:
     static constexpr uint32_t kMaxFrames = 2;
@@ -68,6 +71,7 @@ private:
     bool LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivisions, bool resetCamera);
     bool LoadExternalModel(GfxContext& gfx, const std::filesystem::path& path, bool resetCamera, bool bypassDiskCache);
     bool UploadClusterLodToGpu(GfxContext& gfx, const ClusterLodData& data);
+    bool RebuildInstanceAndVisibilityBuffers(GfxContext& gfx, bool updateCameraClipPlanes);
     void RefreshExternalModelList();
     void SnapFrozenCamera();
     GpuPathSnapshot BuildLiveSnapshot() const;
@@ -80,6 +84,7 @@ private:
     // Compute culling pipeline
     Microsoft::WRL::ComPtr<ID3D12RootSignature> cullRootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> cullPso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> finalizeIndirectPso_;
 
     // Mesh shader render pipeline (MS + PS + ExecuteIndirect)
     Microsoft::WRL::ComPtr<ID3D12RootSignature> meshRootSig_;
@@ -109,6 +114,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> cullDataBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> meshletVertexBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> packedTriangleBuffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> instanceBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> visibleClustersBuffer_;
     D3D12_RESOURCE_STATES visibleClustersState_ = D3D12_RESOURCE_STATE_COMMON;
 
@@ -152,6 +158,13 @@ private:
     std::string activeModelLabel_;
     DirectX::XMFLOAT3 activeBoundsCenter_{ 0.0f, 0.0f, 0.0f };
     float activeBoundsRadius_ = 1.0f;
+    DirectX::XMFLOAT3 gridBoundsCenter_{ 0.0f, 0.0f, 0.0f };
+    float gridBoundsRadius_ = 1.0f;
+
+    int gridSize_ = static_cast<int>(kMinGridSize);
+    float gridSpacing_ = 1.5f;
+    uint32_t instanceCount_ = 1;
+    uint32_t maxVisibleClusters_ = 1;
 
     uint32_t originalTriangles_ = 0;
     uint32_t originalIndexCount_ = 0;
@@ -170,6 +183,8 @@ private:
     uint32_t statsVisibleTriangles_ = 0;
     uint32_t statsFrustumCulled_ = 0;
     uint32_t statsBackfaceCulled_ = 0;
+    uint32_t statsOverflowClusters_ = 0;
+    uint32_t statsInstancesCulled_ = 0;
     std::array<uint32_t, kMaxLodLevels> statsLodClusters_{};
     std::array<uint32_t, kMaxLodLevels> statsLodTriangles_{};
 

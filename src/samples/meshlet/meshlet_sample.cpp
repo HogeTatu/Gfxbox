@@ -46,28 +46,29 @@ struct MeshPipelineStateStream {
 
 struct SceneConstantsGpu {
     XMFLOAT4X4 viewProj;
-    XMFLOAT4X4 world;
     XMFLOAT4 cameraPos;
     XMFLOAT4 cullCameraPos;
     XMFLOAT4 cullFrustumPlanes[6];
     uint32_t meshletCount;
+    uint32_t instanceCount;
     uint32_t vizMode;
     uint32_t enableFrustumCull;
     uint32_t enableBackfaceCull;
     uint32_t wireframeUseMeshletColor;
-    float pad0[3];
+    uint32_t pad0[2];
 };
+static_assert(sizeof(SceneConstantsGpu) == 224);
 constexpr UINT64 kSceneCbAlignedSize = (sizeof(SceneConstantsGpu) + 255ull) & ~255ull;
+constexpr UINT64 kStatsByteSize = 32ull;
 
 struct TraditionalSceneConstantsGpu {
     XMFLOAT4X4 viewProj;
-    XMFLOAT4X4 world;
     XMFLOAT4 cameraPos;
     uint32_t wireframeMode;
     uint32_t pad[3];
 };
+static_assert(sizeof(TraditionalSceneConstantsGpu) == 96);
 constexpr UINT64 kTraditionalCbAlignedSize = (sizeof(TraditionalSceneConstantsGpu) + 255ull) & ~255ull;
-static_assert(sizeof(TraditionalSceneConstantsGpu) == 160);
 
 struct FrustumLineConstants {
     XMFLOAT4X4 viewProj;
@@ -213,6 +214,7 @@ void MeshletSample::OnShutdown(GfxContext& /*gfx*/) {
 
     statsZeroUploadBuffer_.Reset();
     statsBuffer_.Reset();
+    instanceBuffer_.Reset();
     boundsBuffer_.Reset();
     packedTriangleBuffer_.Reset();
     meshletVertexBuffer_.Reset();
@@ -303,24 +305,24 @@ bool MeshletSample::BuildMeshletPipelines(GfxContext& gfx) {
         return false;
     }
 
-    // Root Signature: b0 (CBV), t0..t4 (SRVs), u0 (UAV)
-    D3D12_ROOT_PARAMETER params[7]{};
+    // Root Signature: b0 (CBV), t0..t5 (SRVs), u0 (UAV)
+    D3D12_ROOT_PARAMETER params[8]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].Descriptor.ShaderRegister = 0;
     params[0].Descriptor.RegisterSpace = 0;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    for (UINT i = 0; i < 5; ++i) {
+    for (UINT i = 0; i < 6; ++i) {
         params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[1 + i].Descriptor.ShaderRegister = i;
         params[1 + i].Descriptor.RegisterSpace = 0;
         params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
 
-    params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    params[6].Descriptor.ShaderRegister = 0;
-    params[6].Descriptor.RegisterSpace = 0;
-    params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_AMPLIFICATION;
+    params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[7].Descriptor.ShaderRegister = 0;
+    params[7].Descriptor.RegisterSpace = 0;
+    params[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_AMPLIFICATION;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
     rsDesc.NumParameters = _countof(params);
@@ -437,15 +439,20 @@ bool MeshletSample::BuildTraditionalPipelines(GfxContext& gfx) {
         return false;
     }
 
-    D3D12_ROOT_PARAMETER rootParam{};
-    rootParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParam.Descriptor.ShaderRegister = 0;
-    rootParam.Descriptor.RegisterSpace = 0;
-    rootParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_PARAMETER rootParams[2]{};
+    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParams[0].Descriptor.ShaderRegister = 0;
+    rootParams[0].Descriptor.RegisterSpace = 0;
+    rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    rootParams[1].Descriptor.ShaderRegister = 0;
+    rootParams[1].Descriptor.RegisterSpace = 0;
+    rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = 1;
-    rsDesc.pParameters = &rootParam;
+    rsDesc.NumParameters = _countof(rootParams);
+    rsDesc.pParameters = rootParams;
     rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
     ComPtr<ID3DBlob> sigBlob;
@@ -674,7 +681,7 @@ bool MeshletSample::CreateFrameAndStatsResources(GfxContext& gfx) {
     lineVbDesc.Width = kFrustumLineVertexCount * sizeof(XMFLOAT3);
 
     D3D12_RESOURCE_DESC statsRbDesc = cbDesc;
-    statsRbDesc.Width = 16;
+    statsRbDesc.Width = kStatsByteSize;
 
     for (uint32_t i = 0; i < GfxContext::kBackBufferCount; ++i) {
         if (FAILED(gfx.Device()->CreateCommittedResource(
@@ -726,7 +733,7 @@ bool MeshletSample::CreateFrameAndStatsResources(GfxContext& gfx) {
     if (FAILED(statsZeroUploadBuffer_->Map(0, &emptyRead, &mapped)) || !mapped) {
         return false;
     }
-    std::memset(mapped, 0, 16);
+    std::memset(mapped, 0, static_cast<size_t>(kStatsByteSize));
     statsZeroUploadBuffer_->Unmap(0, nullptr);
 
     return true;
@@ -737,6 +744,52 @@ bool MeshletSample::SetIcosphereSubdivision(GfxContext& gfx, uint32_t subdivisio
     icosphereSubdiv_ = static_cast<int>(clamped);
     pendingSubdiv_ = icosphereSubdiv_;
     return LoadProceduralIcosphere(gfx, clamped, false);
+}
+
+bool MeshletSample::SetGridConfig(GfxContext& gfx, uint32_t gridSize, float spacing) {
+    gridSize_ = static_cast<int>(std::clamp(gridSize, kMinGridSize, kMaxGridSize));
+    gridSpacing_ = std::clamp(spacing, kMinGridSpacing, kMaxGridSpacing);
+    return RebuildInstanceBuffer(gfx, true);
+}
+
+bool MeshletSample::RebuildInstanceBuffer(GfxContext& gfx, bool updateCameraClipPlanes) {
+    const GridLayoutResult grid = BuildGridInstances(
+        static_cast<uint32_t>(gridSize_),
+        gridSpacing_,
+        activeBoundsCenter_,
+        activeBoundsRadius_
+    );
+
+    gfx.WaitForGpuIdle();
+
+    if (!CreateDefaultStructuredBuffer(gfx, grid.instances.data(),
+            grid.instances.size() * sizeof(GpuInstanceData),
+            D3D12_RESOURCE_STATE_GENERIC_READ, instanceBuffer_)) {
+        return false;
+    }
+
+    instanceCount_ = static_cast<uint32_t>(grid.instances.size());
+    gridBoundsCenter_ = grid.boundsCenter;
+    gridBoundsRadius_ = grid.boundsRadius;
+
+    if (updateCameraClipPlanes) {
+        const float minFar = std::max(50.0f, gridBoundsRadius_ * 120.0f);
+        if (camera_.FarZ() < minFar) {
+            camera_.SetClipPlanes(camera_.NearZ(), minFar);
+        }
+    }
+
+    statsRecorded_.fill(false);
+    statsVisibleMeshlets_ = totalMeshlets_ * instanceCount_;
+    statsFrustumCulled_ = 0;
+    statsBackfaceCulled_ = 0;
+    statsVisibleTriangles_ = totalTriangles_ * instanceCount_;
+    statsInstancesCulled_ = 0;
+
+    gpuProfiler_.ResetHistory();
+    abBenchmark_.ClearSnapshots();
+    liveSnapshot_ = {};
+    return true;
 }
 
 bool MeshletSample::LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivisions, bool resetCamera) {
@@ -765,8 +818,13 @@ bool MeshletSample::LoadProceduralIcosphere(GfxContext& gfx, uint32_t subdivisio
     meshletBuildMs_ = cached.built.buildTimeMs;
     modelError_.clear();
 
+    if (!RebuildInstanceBuffer(gfx, true)) {
+        modelError_ = "Failed to build grid instance buffer.";
+        return false;
+    }
+
     if (resetCamera) {
-        camera_.FrameBounds(activeBoundsCenter_, activeBoundsRadius_);
+        camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
         SnapCullingCamera();
     }
     return true;
@@ -817,8 +875,13 @@ bool MeshletSample::LoadExternalModel(GfxContext& gfx, const std::filesystem::pa
     meshletBuildMs_ = cached.built.buildTimeMs;
     modelError_.clear();
 
+    if (!RebuildInstanceBuffer(gfx, true)) {
+        modelError_ = "Failed to build grid instance buffer.";
+        return false;
+    }
+
     if (resetCamera) {
-        camera_.FrameBounds(activeBoundsCenter_, activeBoundsRadius_);
+        camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
         SnapCullingCamera();
     }
     return true;
@@ -977,7 +1040,7 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
 
     // 2. Read completed AS shader culling counters from previous slot submission.
     if (statsRecorded_[fi] && statsReadbackBuffers_[fi]) {
-        const D3D12_RANGE readRange{ 0, 16 };
+        const D3D12_RANGE readRange{ 0, static_cast<SIZE_T>(kStatsByteSize) };
         void* mapped = nullptr;
         if (SUCCEEDED(statsReadbackBuffers_[fi]->Map(0, &readRange, &mapped)) && mapped) {
             const auto* counters = static_cast<const uint32_t*>(mapped);
@@ -985,6 +1048,7 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
             statsFrustumCulled_ = counters[1];
             statsBackfaceCulled_ = counters[2];
             statsVisibleTriangles_ = counters[3];
+            statsInstancesCulled_ = counters[4];
             const D3D12_RANGE emptyWrite{ 0, 0 };
             statsReadbackBuffers_[fi]->Unmap(0, &emptyWrite);
         }
@@ -1009,7 +1073,6 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
     }
 
     const XMMATRIX viewProj = camera_.ViewProjectionMatrix();
-    const XMMATRIX world = XMMatrixIdentity();
     const XMFLOAT3 camPos = camera_.Position();
 
     constexpr float kClearColor[4] = { 0.08f, 0.09f, 0.12f, 1.0f };
@@ -1037,13 +1100,13 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
 
         SceneConstantsGpu cb{};
         XMStoreFloat4x4(&cb.viewProj, viewProj);
-        XMStoreFloat4x4(&cb.world, world);
         cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
         cb.cullCameraPos = { activeCullPos.x, activeCullPos.y, activeCullPos.z, 1.0f };
         for (size_t p = 0; p < 6; ++p) {
             cb.cullFrustumPlanes[p] = activeCullFrustum.planes[p];
         }
         cb.meshletCount = totalMeshlets_;
+        cb.instanceCount = instanceCount_;
         cb.vizMode = static_cast<uint32_t>(vizMode_);
         cb.enableFrustumCull = enableFrustumCull_ ? 1u : 0u;
         cb.enableBackfaceCull = enableBackfaceCull_ ? 1u : 0u;
@@ -1065,7 +1128,7 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
             toCopyDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
             frame.cmdList->ResourceBarrier(1, &toCopyDest);
         }
-        frame.cmdList->CopyBufferRegion(statsBuffer_.Get(), 0, statsZeroUploadBuffer_.Get(), 0, 16);
+        frame.cmdList->CopyBufferRegion(statsBuffer_.Get(), 0, statsZeroUploadBuffer_.Get(), 0, kStatsByteSize);
 
         D3D12_RESOURCE_BARRIER toUav{};
         toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1077,7 +1140,8 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
         statsBufferState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
         ComPtr<ID3D12GraphicsCommandList6> cmd6;
-        if (totalMeshlets_ > 0 && SUCCEEDED(frame.cmdList->QueryInterface(IID_PPV_ARGS(&cmd6))) && cmd6) {
+        if (totalMeshlets_ > 0 && instanceCount_ > 0 && instanceBuffer_ &&
+            SUCCEEDED(frame.cmdList->QueryInterface(IID_PPV_ARGS(&cmd6))) && cmd6) {
             gpuProfiler_.BeginPass(frame.cmdList, fi, 0);
 
             ID3D12PipelineState* pso = (vizMode_ == VizMode::Wireframe)
@@ -1092,10 +1156,11 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
             frame.cmdList->SetGraphicsRootShaderResourceView(3, meshletVertexBuffer_->GetGPUVirtualAddress());
             frame.cmdList->SetGraphicsRootShaderResourceView(4, packedTriangleBuffer_->GetGPUVirtualAddress());
             frame.cmdList->SetGraphicsRootShaderResourceView(5, boundsBuffer_->GetGPUVirtualAddress());
-            frame.cmdList->SetGraphicsRootUnorderedAccessView(6, statsBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootShaderResourceView(6, instanceBuffer_->GetGPUVirtualAddress());
+            frame.cmdList->SetGraphicsRootUnorderedAccessView(7, statsBuffer_->GetGPUVirtualAddress());
 
-            const UINT asGroups = (totalMeshlets_ + 31u) / 32u;
-            cmd6->DispatchMesh(asGroups, 1, 1);
+            const UINT asGroupsX = (totalMeshlets_ + 31u) / 32u;
+            cmd6->DispatchMesh(asGroupsX, instanceCount_, 1);
 
             gpuProfiler_.EndPass(frame.cmdList, fi, 0);
         }
@@ -1109,12 +1174,12 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
         frame.cmdList->ResourceBarrier(1, &toCopySrc);
         statsBufferState_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
-        frame.cmdList->CopyBufferRegion(statsReadbackBuffers_[fi].Get(), 0, statsBuffer_.Get(), 0, 16);
+        frame.cmdList->CopyBufferRegion(statsReadbackBuffers_[fi].Get(), 0, statsBuffer_.Get(), 0, kStatsByteSize);
         statsRecorded_[fi] = true;
-    } else if (totalIndices_ > 0 && traditionalRootSig_ && traditionalSolidPso_) {
+    } else if (totalIndices_ > 0 && instanceCount_ > 0 && instanceBuffer_ &&
+               traditionalRootSig_ && traditionalSolidPso_) {
         TraditionalSceneConstantsGpu cb{};
         XMStoreFloat4x4(&cb.viewProj, viewProj);
-        XMStoreFloat4x4(&cb.world, world);
         cb.cameraPos = { camPos.x, camPos.y, camPos.z, 1.0f };
         cb.wireframeMode = (vizMode_ == VizMode::Wireframe) ? 1u : 0u;
 
@@ -1142,12 +1207,13 @@ void MeshletSample::OnRender(GfxContext& /*gfx*/, const FrameContext& frame) {
         frame.cmdList->SetGraphicsRootSignature(traditionalRootSig_.Get());
         frame.cmdList->SetPipelineState(pso);
         frame.cmdList->SetGraphicsRootConstantBufferView(0, traditionalConstantBuffers_[fi]->GetGPUVirtualAddress());
+        frame.cmdList->SetGraphicsRootShaderResourceView(1, instanceBuffer_->GetGPUVirtualAddress());
         frame.cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         frame.cmdList->IASetVertexBuffers(0, 1, &vbv);
         frame.cmdList->IASetIndexBuffer(&ibv);
 
         gpuProfiler_.BeginPass(frame.cmdList, fi, 0);
-        frame.cmdList->DrawIndexedInstanced(totalIndices_, 1, 0, 0, 0);
+        frame.cmdList->DrawIndexedInstanced(totalIndices_, instanceCount_, 0, 0, 0);
         gpuProfiler_.EndPass(frame.cmdList, fi, 0);
     }
 
@@ -1291,7 +1357,7 @@ void MeshletSample::OnGui(GfxContext& gfx) {
         }
         ImGui::SameLine();
         if (ImGui::Button("Reset")) {
-            camera_.FrameBounds(activeBoundsCenter_, activeBoundsRadius_);
+            camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
             if (freezeCullingCamera_) {
                 SnapCullingCamera();
             }
@@ -1300,6 +1366,32 @@ void MeshletSample::OnGui(GfxContext& gfx) {
             ImGui::TextDisabled("LMB: Orbit | Shift+LMB / MMB: Pan | Wheel: Zoom");
         } else {
             ImGui::TextDisabled("RMB/LMB: Look | WASD/QE: Move | Shift: Fast");
+        }
+    }
+
+    // 3.5 Grid Instancing (N x N)
+    if (ImGui::CollapsingHeader("Grid Instancing", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool gridChanged = false;
+        ImGui::BeginDisabled(abBenchmark_.IsRunning());
+        if (ImGui::SliderInt("Grid Size (N x N)", &gridSize_,
+                static_cast<int>(kMinGridSize), static_cast<int>(kMaxGridSize))) {
+            gridChanged = true;
+        }
+        if (ImGui::SliderFloat("Instance Spacing", &gridSpacing_, kMinGridSpacing, kMaxGridSpacing, "%.2fx")) {
+            gridChanged = true;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Text("Instances: %ux%u = %u", gridSize_, gridSize_, instanceCount_);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Frame Grid")) {
+            camera_.FrameBounds(gridBoundsCenter_, gridBoundsRadius_);
+            if (freezeCullingCamera_) {
+                SnapCullingCamera();
+            }
+        }
+        if (gridChanged) {
+            RebuildInstanceBuffer(gfx, true);
         }
     }
 
@@ -1370,17 +1462,32 @@ void MeshletSample::OnGui(GfxContext& gfx) {
 
     // 5. Meshlet Statistics & GPU A/B Comparison
     if (ImGui::CollapsingHeader("Statistics & A/B Compare", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const uint64_t totalSceneMeshlets = static_cast<uint64_t>(totalMeshlets_) * instanceCount_;
+        const uint64_t totalSceneTris = static_cast<uint64_t>(totalTriangles_) * instanceCount_;
         const float avgTris = (totalMeshlets_ > 0)
             ? static_cast<float>(totalTriangles_) / static_cast<float>(totalMeshlets_)
             : 0.0f;
-        const float passPct = (totalMeshlets_ > 0)
-            ? (static_cast<float>(statsVisibleMeshlets_) / static_cast<float>(totalMeshlets_)) * 100.0f
+        const float passPct = (totalSceneMeshlets > 0)
+            ? (static_cast<float>(statsVisibleMeshlets_) / static_cast<float>(totalSceneMeshlets)) * 100.0f
+            : 0.0f;
+        const uint64_t drawnTris = (renderPath_ == RenderPath::Meshlet)
+            ? (liveSnapshot_.valid ? liveSnapshot_.emittedPrimitives : static_cast<uint64_t>(statsVisibleTriangles_))
+            : totalSceneTris;
+        const float sceneTriPct = (totalSceneTris > 0)
+            ? (static_cast<float>(drawnTris) / static_cast<float>(totalSceneTris)) * 100.0f
             : 0.0f;
 
-        ImGui::Text("Vertices: %u  |  Tris: %u  |  Meshlets: %u", totalVertices_, totalTriangles_, totalMeshlets_);
+        ImGui::Text("Base Mesh: %uV  |  %uT  |  %u Meshlets", totalVertices_, totalTriangles_, totalMeshlets_);
+        ImGui::Text("Scene (%u inst): %llu Tris  |  Drawn: %llu (%.1f%%)",
+            instanceCount_,
+            static_cast<unsigned long long>(totalSceneTris),
+            static_cast<unsigned long long>(drawnTris),
+            sceneTriPct);
         if (!isTraditional) {
-            ImGui::Text("AS Visible: %u (%.1f%%)  |  Avg %.1f tris/meshlet", statsVisibleMeshlets_, passPct, avgTris);
-            ImGui::Text("AS Culled - Frustum: %u  |  Backface: %u", statsFrustumCulled_, statsBackfaceCulled_);
+            ImGui::Text("AS Visible: %u / %llu (%.1f%%)  |  Avg %.1f tris",
+                statsVisibleMeshlets_, static_cast<unsigned long long>(totalSceneMeshlets), passPct, avgTris);
+            ImGui::Text("Inst Frustum Culled: %u / %u  |  Meshlet F: %u  B: %u",
+                statsInstancesCulled_, instanceCount_, statsFrustumCulled_, statsBackfaceCulled_);
         }
         ImGui::TextDisabled("Meshlet build: %.2f ms", meshletBuildMs_);
         ImGui::Separator();

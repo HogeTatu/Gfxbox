@@ -62,6 +62,8 @@ add_library(gfxbox_utils STATIC
     src/utils/gpu_profiler.cpp
     src/utils/gpu_timer.h
     src/utils/gpu_timer.cpp
+    src/utils/grid_instances.h
+    src/utils/grid_instances.cpp
     src/utils/mesh_loader.h
     src/utils/mesh_loader.cpp
 )
@@ -189,6 +191,12 @@ gfxbox_register_shader(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/meshlet_lod_cull.hlsl"
     DEST_REL "meshlet_lod/meshlet_lod_cull.hlsl"
     ENTRY "CSMain"
+    PROFILE "cs_6_5"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/meshlet_lod/meshlet_lod_cull.hlsl"
+    DEST_REL "meshlet_lod/meshlet_lod_cull.hlsl"
+    ENTRY "CSFinalizeIndirectArgs"
     PROFILE "cs_6_5"
 )
 gfxbox_register_shader(
