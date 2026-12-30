@@ -25,8 +25,20 @@ constexpr const char* kTileResLabels[] = { "64 px", "128 px", "256 px" };
 
 struct BakeConstantsGpu {
     XMFLOAT4X4 viewProj;
+    XMFLOAT4 baseColorFactor{ 1.0f, 1.0f, 1.0f, 1.0f };
+    float alphaCutoff = 0.5f;
+    uint32_t useAlphaMask = 0u;
+    uint32_t pad[2]{};
 };
-static_assert(sizeof(BakeConstantsGpu) == 64);
+static_assert(sizeof(BakeConstantsGpu) == 96);
+
+struct MeshMaterialConstantsGpu {
+    XMFLOAT4 baseColorFactor{ 1.0f, 1.0f, 1.0f, 1.0f };
+    float alphaCutoff = 0.5f;
+    uint32_t useAlphaMask = 0u;
+    uint32_t pad[2]{};
+};
+static_assert(sizeof(MeshMaterialConstantsGpu) == 32);
 
 struct PreprocessConstantsGpu {
     uint32_t atlasGrid;
@@ -170,16 +182,20 @@ XMFLOAT3 GetTileBakeDirection(uint32_t tileIdx, uint32_t atlasGrid, ImpostorSamp
     return OctahedralDecode(uv);
 }
 
-D3D12_STATIC_SAMPLER_DESC MakeStaticSampler(UINT reg, D3D12_FILTER filter) {
+D3D12_STATIC_SAMPLER_DESC MakeStaticSampler(
+    UINT reg,
+    D3D12_FILTER filter,
+    D3D12_TEXTURE_ADDRESS_MODE addressMode = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL) {
     D3D12_STATIC_SAMPLER_DESC s{};
     s.Filter = filter;
-    s.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    s.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    s.AddressU = addressMode;
+    s.AddressV = addressMode;
+    s.AddressW = addressMode;
     s.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     s.MaxLOD = D3D12_FLOAT32_MAX;
     s.ShaderRegister = reg;
-    s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    s.ShaderVisibility = visibility;
     return s;
 }
 
@@ -203,6 +219,21 @@ bool ImpostorSample::OnInit(GfxContext& gfx) {
 
     gpuProfiler_.Initialize(gfx.Device(), gfx.CommandQueue(), GfxContext::kBackBufferCount, 2);
 
+    ImpostorTextureData whiteTex{};
+    whiteTex.width = 1;
+    whiteTex.height = 1;
+    whiteTex.rgba = { 255, 255, 255, 255 };
+    if (!CreateTexture2DWithUpload(gfx, whiteTex, fallbackWhiteTex_, kSlotFallbackWhiteSrv)) {
+        return false;
+    }
+
+    const std::filesystem::path defaultTreePath =
+        MeshLoader::ResolveExternalAssetsDirectory() / "trees" / "quiver_tree_01" / "quiver_tree_01_1k.gltf";
+    std::error_code ec;
+    if (std::filesystem::exists(defaultTreePath, ec) && LoadExternalModel(gfx, defaultTreePath, true)) {
+        return true;
+    }
+
     if (!LoadModelPreset(gfx, ModelPreset::PalmTree, true)) {
         return false;
     }
@@ -214,6 +245,10 @@ void ImpostorSample::OnShutdown(GfxContext& /*gfx*/) {
     gpuProfiler_.Shutdown();
 
     for (auto& cb : sceneConstantBuffers_) cb.Reset();
+    modelSubmeshes_.clear();
+    modelMaterials_.clear();
+    modelTextures_.clear();
+    fallbackWhiteTex_.Reset();
     instanceBuffer_.Reset();
     indexBuffer_.Reset();
     vertexBuffer_.Reset();
@@ -364,19 +399,34 @@ bool ImpostorSample::BuildPipelines(GfxContext& gfx) {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR",    0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
     };
 
     // 1. Bake RootSig & PSO (MRT: R8G8B8A8, R8G8B8A8, R16_UNORM + D32_FLOAT)
     {
-        D3D12_ROOT_PARAMETER p{};
-        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p.Constants.ShaderRegister = 0;
-        p.Constants.Num32BitValues = sizeof(BakeConstantsGpu) / 4;
-        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 1;
+        srvRange.BaseShaderRegister = 0;
+
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.Num32BitValues = sizeof(BakeConstantsGpu) / 4;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = { 1, &srvRange };
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        const D3D12_STATIC_SAMPLER_DESC sampler = MakeStaticSampler(
+            0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_SHADER_VISIBILITY_PIXEL);
 
         D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-        rsDesc.NumParameters = 1;
-        rsDesc.pParameters = &p;
+        rsDesc.NumParameters = _countof(params);
+        rsDesc.pParameters = params;
+        rsDesc.NumStaticSamplers = 1;
+        rsDesc.pStaticSamplers = &sampler;
         rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         if (!createRs(rsDesc, bakeRootSig_)) {
             return false;
@@ -455,19 +505,36 @@ bool ImpostorSample::BuildPipelines(GfxContext& gfx) {
         }
     }
 
-    // 3. Original Mesh RootSig & PSOs (b0 CBV, t0 root SRV)
+    // 3. Original Mesh RootSig & PSOs (b0 CBV, t0 root SRV, b1 material constants, t1 albedo SRV table)
     {
-        D3D12_ROOT_PARAMETER params[2]{};
+        D3D12_DESCRIPTOR_RANGE srvRange{};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 1;
+        srvRange.BaseShaderRegister = 1;
+
+        D3D12_ROOT_PARAMETER params[4]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor.ShaderRegister = 0;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[1].Descriptor.ShaderRegister = 0;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[2].Constants.ShaderRegister = 1;
+        params[2].Constants.Num32BitValues = sizeof(MeshMaterialConstantsGpu) / 4;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[3].DescriptorTable = { 1, &srvRange };
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        const D3D12_STATIC_SAMPLER_DESC sampler = MakeStaticSampler(
+            0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_SHADER_VISIBILITY_PIXEL);
 
         D3D12_ROOT_SIGNATURE_DESC rsDesc{};
         rsDesc.NumParameters = _countof(params);
         rsDesc.pParameters = params;
+        rsDesc.NumStaticSamplers = 1;
+        rsDesc.pStaticSamplers = &sampler;
         rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         if (!createRs(rsDesc, meshRootSig_)) {
             return false;
@@ -509,7 +576,7 @@ bool ImpostorSample::BuildPipelines(GfxContext& gfx) {
             return SUCCEEDED(gfx.Device()->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&outPso)));
         };
 
-        if (!makeMeshPso(meshPs.bytecode.Get(), D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK,
+        if (!makeMeshPso(meshPs.bytecode.Get(), D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE,
                 gfx.BackBufferFormat(), false, true, meshSolidPso_) ||
             !makeMeshPso(meshPs.bytecode.Get(), D3D12_FILL_MODE_WIREFRAME, D3D12_CULL_MODE_NONE,
                 gfx.BackBufferFormat(), false, true, meshWireframePso_) ||
@@ -926,14 +993,135 @@ bool ImpostorSample::LoadModelPreset(GfxContext& gfx, ModelPreset preset, bool r
     return EnsureAtlasUpToDate(gfx);
 }
 
+bool ImpostorSample::CreateTexture2DWithUpload(
+    GfxContext& gfx,
+    const ImpostorTextureData& texData,
+    ComPtr<ID3D12Resource>& outTex,
+    uint32_t srvSlot) {
+    outTex.Reset();
+    if (texData.width == 0 || texData.height == 0 || texData.rgba.empty() || srvSlot >= kSrvUavCount) {
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES defaultHeap{};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_HEAP_PROPERTIES uploadHeap{};
+    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+    D3D12_RESOURCE_DESC texDesc{};
+    texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texDesc.Width = texData.width;
+    texDesc.Height = texData.height;
+    texDesc.DepthOrArraySize = 1;
+    texDesc.MipLevels = 1;
+    texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texDesc.SampleDesc.Count = 1;
+
+    if (FAILED(gfx.Device()->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&outTex)))) {
+        return false;
+    }
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT numRows = 0;
+    UINT64 rowSizeInBytes = 0;
+    UINT64 totalBytes = 0;
+    gfx.Device()->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSizeInBytes, &totalBytes);
+
+    D3D12_RESOURCE_DESC uploadDesc{};
+    uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    uploadDesc.Width = totalBytes;
+    uploadDesc.Height = 1;
+    uploadDesc.DepthOrArraySize = 1;
+    uploadDesc.MipLevels = 1;
+    uploadDesc.SampleDesc.Count = 1;
+    uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ComPtr<ID3D12Resource> upload;
+    if (FAILED(gfx.Device()->CreateCommittedResource(
+            &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)))) {
+        outTex.Reset();
+        return false;
+    }
+
+    uint8_t* mapped = nullptr;
+    const D3D12_RANGE emptyRead{ 0, 0 };
+    if (FAILED(upload->Map(0, &emptyRead, reinterpret_cast<void**>(&mapped))) || !mapped) {
+        outTex.Reset();
+        return false;
+    }
+    const size_t srcRowPitch = static_cast<size_t>(texData.width) * 4u;
+    const size_t copyBytes = std::min(srcRowPitch, static_cast<size_t>(rowSizeInBytes));
+    for (UINT row = 0; row < numRows; ++row) {
+        const size_t srcOff = static_cast<size_t>(row) * srcRowPitch;
+        if (srcOff + copyBytes > texData.rgba.size()) {
+            break;
+        }
+        std::memcpy(
+            mapped + footprint.Offset + static_cast<UINT64>(row) * footprint.Footprint.RowPitch,
+            texData.rgba.data() + srcOff,
+            copyBytes);
+    }
+    upload->Unmap(0, nullptr);
+
+    const bool ok = gfx.ExecuteImmediate([&](ID3D12GraphicsCommandList* cmd) {
+        TransitionBarrier(cmd, outTex.Get(),
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = outTex.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = 0;
+
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = upload.Get();
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcLoc.PlacedFootprint = footprint;
+
+        cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        TransitionBarrier(cmd, outTex.Get(),
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return true;
+    });
+
+    if (!ok) {
+        outTex.Reset();
+        return false;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+    srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvDesc.Texture2D.MipLevels = 1;
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle{
+        srvUavHeap_->GetCPUDescriptorHandleForHeapStart().ptr + static_cast<SIZE_T>(srvSlot) * srvUavDescSize_
+    };
+    gfx.Device()->CreateShaderResourceView(outTex.Get(), &srvDesc, cpuHandle);
+    return true;
+}
+
+uint32_t ImpostorSample::ResolveMaterialAlbedoSlot(uint32_t materialIndex) const {
+    if (materialIndex < modelMaterials_.size()) {
+        const int32_t texIdx = modelMaterials_[materialIndex].albedoTextureIndex;
+        if (texIdx >= 0 && static_cast<size_t>(texIdx) < modelTextures_.size() &&
+            modelTextures_[static_cast<size_t>(texIdx)]) {
+            return kSlotModelTexBase + static_cast<uint32_t>(texIdx);
+        }
+    }
+    return kSlotFallbackWhiteSrv;
+}
+
 bool ImpostorSample::LoadExternalModel(GfxContext& gfx, const std::filesystem::path& path, bool resetCamera) {
-    MeshData loaded{};
+    ColoredMeshData mesh{};
     std::string err;
-    if (!MeshLoader::LoadFromFile(path, loaded, true, &err)) {
+    if (!LoadImpostorModelFromFile(path, mesh, &err)) {
         modelError_ = err;
         return false;
     }
-    const ColoredMeshData mesh = ConvertMeshDataToColored(loaded);
     if (!UploadModelToGpu(gfx, mesh)) {
         modelError_ = "Failed to upload external model buffers.";
         return false;
@@ -972,6 +1160,27 @@ bool ImpostorSample::UploadModelToGpu(GfxContext& gfx, const ColoredMeshData& me
             mesh.indices.size() * sizeof(uint32_t),
             D3D12_RESOURCE_STATE_GENERIC_READ, indexBuffer_)) {
         return false;
+    }
+
+    modelTextures_.clear();
+    const size_t texCount = std::min(mesh.textures.size(), static_cast<size_t>(kMaxModelTextures));
+    modelTextures_.reserve(texCount);
+    for (size_t i = 0; i < texCount; ++i) {
+        ComPtr<ID3D12Resource> texRes;
+        if (CreateTexture2DWithUpload(gfx, mesh.textures[i], texRes, kSlotModelTexBase + static_cast<uint32_t>(i))) {
+            modelTextures_.push_back(std::move(texRes));
+        } else {
+            modelTextures_.emplace_back();
+        }
+    }
+
+    modelMaterials_ = mesh.materials;
+    if (modelMaterials_.empty()) {
+        modelMaterials_.push_back(ImpostorMaterialData{});
+    }
+    modelSubmeshes_ = mesh.submeshes;
+    if (modelSubmeshes_.empty()) {
+        modelSubmeshes_.push_back({ 0u, static_cast<uint32_t>(mesh.indices.size()), 0u });
     }
 
     totalVertices_ = static_cast<uint32_t>(mesh.vertices.size());
@@ -1072,6 +1281,10 @@ bool ImpostorSample::BakeAtlas(GfxContext& gfx) {
         cmd->ClearRenderTargetView(rtvs[2], clearDepthRt, 0, nullptr);
         cmd->ClearDepthStencilView(bakeDsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
+        ID3D12DescriptorHeap* heaps[] = { srvUavHeap_.Get() };
+        cmd->SetDescriptorHeaps(1, heaps);
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = srvUavHeap_->GetGPUDescriptorHandleForHeapStart();
+
         cmd->SetGraphicsRootSignature(bakeRootSig_.Get());
         cmd->SetPipelineState(bakePso_.Get());
         cmd->OMSetRenderTargets(3, rtvs, FALSE, &bakeDsv);
@@ -1125,10 +1338,29 @@ bool ImpostorSample::BakeAtlas(GfxContext& gfx) {
             const XMMATRIX view = XMMatrixLookAtRH(eyeV, centerV, upV);
             const XMMATRIX vpMat = XMMatrixMultiply(view, proj);
 
-            BakeConstantsGpu bc{};
-            XMStoreFloat4x4(&bc.viewProj, vpMat);
-            cmd->SetGraphicsRoot32BitConstants(0, sizeof(BakeConstantsGpu) / 4, &bc, 0);
-            cmd->DrawIndexedInstanced(totalIndices_, 1, 0, 0, 0);
+            for (const ImpostorSubmesh& sub : modelSubmeshes_) {
+                if (sub.indexCount == 0) {
+                    continue;
+                }
+                const ImpostorMaterialData& mat =
+                    (sub.materialIndex < modelMaterials_.size())
+                        ? modelMaterials_[sub.materialIndex]
+                        : modelMaterials_[0];
+                const uint32_t texSlot = ResolveMaterialAlbedoSlot(sub.materialIndex);
+
+                BakeConstantsGpu bc{};
+                XMStoreFloat4x4(&bc.viewProj, vpMat);
+                bc.baseColorFactor = {
+                    mat.baseColorFactor[0], mat.baseColorFactor[1],
+                    mat.baseColorFactor[2], mat.baseColorFactor[3]
+                };
+                bc.alphaCutoff = mat.alphaCutoff;
+                bc.useAlphaMask = mat.alphaMask ? 1u : 0u;
+                cmd->SetGraphicsRoot32BitConstants(0, sizeof(BakeConstantsGpu) / 4, &bc, 0);
+                cmd->SetGraphicsRootDescriptorTable(
+                    1, { gpuBase.ptr + static_cast<SIZE_T>(texSlot) * srvUavDescSize_ });
+                cmd->DrawIndexedInstanced(sub.indexCount, 1, sub.indexOffset, 0, 0);
+            }
         }
 
         // 2. Transition source atlases for Compute dilation & 8-Strip extraction
@@ -1141,13 +1373,10 @@ bool ImpostorSample::BakeAtlas(GfxContext& gfx) {
         TransitionBarrier(cmd, stripBuffer_.Get(),
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        ID3D12DescriptorHeap* heaps[] = { srvUavHeap_.Get() };
-        cmd->SetDescriptorHeaps(1, heaps);
         cmd->SetComputeRootSignature(preprocessRootSig_.Get());
 
         const PreprocessConstantsGpu pc{ grid, tileRes, alphaCutoff_, 0u };
         cmd->SetComputeRoot32BitConstants(0, sizeof(PreprocessConstantsGpu) / 4, &pc, 0);
-        const D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = srvUavHeap_->GetGPUDescriptorHandleForHeapStart();
         cmd->SetComputeRootDescriptorTable(1, { gpuBase.ptr + kSlotSrcAlbedoSrv * srvUavDescSize_ });
         cmd->SetComputeRootDescriptorTable(2, { gpuBase.ptr + kSlotDstAlbedoUav * srvUavDescSize_ });
 
@@ -1400,7 +1629,25 @@ void ImpostorSample::OnRender(GfxContext& gfx, const FrameContext& frame) {
             frame.cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             frame.cmdList->IASetVertexBuffers(0, 1, &vbv);
             frame.cmdList->IASetIndexBuffer(&ibv);
-            frame.cmdList->DrawIndexedInstanced(totalIndices_, instanceCount_, 0, 0, 0);
+            for (const ImpostorSubmesh& sub : modelSubmeshes_) {
+                if (sub.indexCount == 0) continue;
+                const ImpostorMaterialData& mat =
+                    (sub.materialIndex < modelMaterials_.size())
+                        ? modelMaterials_[sub.materialIndex]
+                        : modelMaterials_[0];
+                const uint32_t texSlot = ResolveMaterialAlbedoSlot(sub.materialIndex);
+                MeshMaterialConstantsGpu mc{};
+                mc.baseColorFactor = {
+                    mat.baseColorFactor[0], mat.baseColorFactor[1],
+                    mat.baseColorFactor[2], mat.baseColorFactor[3]
+                };
+                mc.alphaCutoff = mat.alphaCutoff;
+                mc.useAlphaMask = mat.alphaMask ? 1u : 0u;
+                frame.cmdList->SetGraphicsRoot32BitConstants(2, sizeof(MeshMaterialConstantsGpu) / 4, &mc, 0);
+                frame.cmdList->SetGraphicsRootDescriptorTable(
+                    3, { gpuBase.ptr + static_cast<SIZE_T>(texSlot) * srvUavDescSize_ });
+                frame.cmdList->DrawIndexedInstanced(sub.indexCount, instanceCount_, sub.indexOffset, 0, 0);
+            }
         } else {
             const UINT vertCount = (geomMode_ == CardGeomMode::EightStrip) ? 48u : 6u;
             frame.cmdList->SetGraphicsRootSignature(cardRootSig_.Get());
@@ -1451,7 +1698,25 @@ void ImpostorSample::OnRender(GfxContext& gfx, const FrameContext& frame) {
         frame.cmdList->IASetIndexBuffer(&ibv);
 
         gpuProfiler_.BeginPass(frame.cmdList, fi, 1);
-        frame.cmdList->DrawIndexedInstanced(totalIndices_, instanceCount_, 0, 0, 0);
+        for (const ImpostorSubmesh& sub : modelSubmeshes_) {
+            if (sub.indexCount == 0) continue;
+            const ImpostorMaterialData& mat =
+                (sub.materialIndex < modelMaterials_.size())
+                    ? modelMaterials_[sub.materialIndex]
+                    : modelMaterials_[0];
+            const uint32_t texSlot = ResolveMaterialAlbedoSlot(sub.materialIndex);
+            MeshMaterialConstantsGpu mc{};
+            mc.baseColorFactor = {
+                mat.baseColorFactor[0], mat.baseColorFactor[1],
+                mat.baseColorFactor[2], mat.baseColorFactor[3]
+            };
+            mc.alphaCutoff = mat.alphaCutoff;
+            mc.useAlphaMask = mat.alphaMask ? 1u : 0u;
+            frame.cmdList->SetGraphicsRoot32BitConstants(2, sizeof(MeshMaterialConstantsGpu) / 4, &mc, 0);
+            frame.cmdList->SetGraphicsRootDescriptorTable(
+                3, { gpuBase.ptr + static_cast<SIZE_T>(texSlot) * srvUavDescSize_ });
+            frame.cmdList->DrawIndexedInstanced(sub.indexCount, instanceCount_, sub.indexOffset, 0, 0);
+        }
         gpuProfiler_.EndPass(frame.cmdList, fi, 1);
     } else {
         const UINT vertCount = (geomMode_ == CardGeomMode::EightStrip) ? 48u : 6u;
@@ -1628,8 +1893,20 @@ void ImpostorSample::OnGui(GfxContext& gfx) {
 
     // 6. Model Source
     if (ImGui::CollapsingHeader("Model Source")) {
-        ImGui::Text("Active: %s (%u tris)", activeModelLabel_.c_str(), totalTriangles_);
+        ImGui::Text("Active: %s (%u tris, %zu sub, %zu tex)",
+            activeModelLabel_.c_str(), totalTriangles_, modelSubmeshes_.size(), modelTextures_.size());
         ImGui::BeginDisabled(runningAb);
+        const std::filesystem::path treesDir = MeshLoader::ResolveExternalAssetsDirectory() / "trees";
+        const std::filesystem::path q1 = treesDir / "quiver_tree_01" / "quiver_tree_01_1k.gltf";
+        const std::filesystem::path q2 = treesDir / "quiver_tree_02" / "quiver_tree_02_1k.gltf";
+        std::error_code ec;
+        const bool hasQ1 = std::filesystem::exists(q1, ec);
+        const bool hasQ2 = std::filesystem::exists(q2, ec);
+        if (hasQ1 || hasQ2) {
+            if (hasQ1 && ImGui::Button("Quiver Tree 01")) LoadExternalModel(gfx, q1, true);
+            if (hasQ1 && hasQ2) ImGui::SameLine();
+            if (hasQ2 && ImGui::Button("Quiver Tree 02")) LoadExternalModel(gfx, q2, true);
+        }
         if (ImGui::Button("Palm Tree")) LoadModelPreset(gfx, ModelPreset::PalmTree, true);
         ImGui::SameLine();
         if (ImGui::Button("Conifer")) LoadModelPreset(gfx, ModelPreset::ConiferTree, true);

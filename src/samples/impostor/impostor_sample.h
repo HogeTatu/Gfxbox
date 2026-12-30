@@ -96,7 +96,10 @@ private:
         kSlotDepthSrv = 7,
         kSlotStripsSrv = 8,
         kSlotOverdrawSrv = 9,
-        kSrvUavCount = 16,
+        kSlotFallbackWhiteSrv = 10,
+        kSlotModelTexBase = 11,
+        kMaxModelTextures = 48,
+        kSrvUavCount = 64,
     };
 
     struct SavedConfig {
@@ -110,6 +113,12 @@ private:
     bool CreateConstantBuffers(GfxContext& gfx);
     bool CreateScreenResources(GfxContext& gfx, uint32_t width, uint32_t height);
     bool CreateAtlasResources(GfxContext& gfx, uint32_t grid, uint32_t tileRes);
+    bool CreateTexture2DWithUpload(
+        GfxContext& gfx,
+        const ImpostorTextureData& texData,
+        Microsoft::WRL::ComPtr<ID3D12Resource>& outTex,
+        uint32_t srvSlot);
+    uint32_t ResolveMaterialAlbedoSlot(uint32_t materialIndex) const;
 
     bool LoadModelPreset(GfxContext& gfx, ModelPreset preset, bool resetCamera);
     bool LoadExternalModel(GfxContext& gfx, const std::filesystem::path& path, bool resetCamera);
@@ -169,10 +178,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> bakeDepthBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> stripBuffer_;
 
-    // Geometry & instance buffers
+    // Geometry, material & instance buffers
     Microsoft::WRL::ComPtr<ID3D12Resource> vertexBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> indexBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> instanceBuffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> fallbackWhiteTex_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> modelTextures_;
+    std::vector<ImpostorMaterialData> modelMaterials_;
+    std::vector<ImpostorSubmesh> modelSubmeshes_;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kMaxFrames> sceneConstantBuffers_{};
 
     // State & profiling

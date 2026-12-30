@@ -1,8 +1,24 @@
 #include "samples/impostor/impostor_math.h"
 
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+#include <cgltf.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+#include <Windows.h>
+#include <objbase.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#include <unordered_map>
 
 namespace gfxbox {
 
@@ -28,9 +44,9 @@ void AppendTriangle(
     XMFLOAT3 p1, XMFLOAT3 n1, XMFLOAT3 c1,
     XMFLOAT3 p2, XMFLOAT3 n2, XMFLOAT3 c2) {
     const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
-    mesh.vertices.push_back({ { p0.x, p0.y, p0.z }, { n0.x, n0.y, n0.z }, { c0.x, c0.y, c0.z } });
-    mesh.vertices.push_back({ { p1.x, p1.y, p1.z }, { n1.x, n1.y, n1.z }, { c1.x, c1.y, c1.z } });
-    mesh.vertices.push_back({ { p2.x, p2.y, p2.z }, { n2.x, n2.y, n2.z }, { c2.x, c2.y, c2.z } });
+    mesh.vertices.push_back({ { p0.x, p0.y, p0.z }, { n0.x, n0.y, n0.z }, { c0.x, c0.y, c0.z }, { 0.0f, 0.0f } });
+    mesh.vertices.push_back({ { p1.x, p1.y, p1.z }, { n1.x, n1.y, n1.z }, { c1.x, c1.y, c1.z }, { 0.0f, 0.0f } });
+    mesh.vertices.push_back({ { p2.x, p2.y, p2.z }, { n2.x, n2.y, n2.z }, { c2.x, c2.y, c2.z }, { 0.0f, 0.0f } });
     mesh.indices.push_back(base + 0);
     mesh.indices.push_back(base + 1);
     mesh.indices.push_back(base + 2);
@@ -127,12 +143,14 @@ void AppendConeRing(
         mesh.vertices.push_back({
             { ca * rBottom, yBottom, sa * rBottom },
             { n.x, n.y, n.z },
-            { colorBottom.x, colorBottom.y, colorBottom.z }
+            { colorBottom.x, colorBottom.y, colorBottom.z },
+            { 0.0f, 0.0f }
         });
         mesh.vertices.push_back({
             { ca * rTop, yTop, sa * rTop },
             { n.x, n.y, n.z },
-            { colorTop.x, colorTop.y, colorTop.z }
+            { colorTop.x, colorTop.y, colorTop.z },
+            { 0.0f, 0.0f }
         });
     }
 
@@ -158,7 +176,8 @@ void AppendConeRing(
         mesh.vertices.push_back({
             { 0.0f, yBottom, 0.0f },
             { down.x, down.y, down.z },
-            { colorBottom.x * 0.65f, colorBottom.y * 0.65f, colorBottom.z * 0.65f }
+            { colorBottom.x * 0.65f, colorBottom.y * 0.65f, colorBottom.z * 0.65f },
+            { 0.0f, 0.0f }
         });
         for (uint32_t s = 0; s < segments; ++s) {
             const float a0 = (static_cast<float>(s) / static_cast<float>(segments)) * kTwoPi;
@@ -167,12 +186,14 @@ void AppendConeRing(
             mesh.vertices.push_back({
                 { std::cos(a0) * rBottom, yBottom, std::sin(a0) * rBottom },
                 { down.x, down.y, down.z },
-                { colorBottom.x * 0.72f, colorBottom.y * 0.72f, colorBottom.z * 0.72f }
+                { colorBottom.x * 0.72f, colorBottom.y * 0.72f, colorBottom.z * 0.72f },
+                { 0.0f, 0.0f }
             });
             mesh.vertices.push_back({
                 { std::cos(a1) * rBottom, yBottom, std::sin(a1) * rBottom },
                 { down.x, down.y, down.z },
-                { colorBottom.x * 0.72f, colorBottom.y * 0.72f, colorBottom.z * 0.72f }
+                { colorBottom.x * 0.72f, colorBottom.y * 0.72f, colorBottom.z * 0.72f },
+                { 0.0f, 0.0f }
             });
             mesh.indices.push_back(cIdx);
             mesh.indices.push_back(v0 + 1);
@@ -195,7 +216,8 @@ void AppendSphere(ColoredMeshData& mesh, XMFLOAT3 center, float radius, XMFLOAT3
             mesh.vertices.push_back({
                 { center.x + n.x * radius, center.y + n.y * radius, center.z + n.z * radius },
                 { n.x, n.y, n.z },
-                { color.x, color.y, color.z }
+                { color.x, color.y, color.z },
+                { 0.0f, 0.0f }
             });
         }
     }
@@ -365,7 +387,8 @@ ColoredMeshData GenerateProceduralPalmTree() {
             mesh.vertices.push_back({
                 { c.x + std::cos(a) * radius, c.y, c.z + std::sin(a) * radius },
                 { nn.x, nn.y, nn.z },
-                { barkColor.x, barkColor.y, barkColor.z }
+                { barkColor.x, barkColor.y, barkColor.z },
+                { 0.0f, 0.0f }
             });
         }
     }
@@ -466,6 +489,8 @@ ColoredMeshData GenerateProceduralPalmTree() {
     }
 
     NormalizeColoredMeshToUnitSphere(mesh);
+    mesh.materials.push_back(ImpostorMaterialData{});
+    mesh.submeshes.push_back({ 0u, static_cast<uint32_t>(mesh.indices.size()), 0u });
     return mesh;
 }
 
@@ -496,6 +521,8 @@ ColoredMeshData GenerateProceduralConiferTree() {
     }
 
     NormalizeColoredMeshToUnitSphere(mesh);
+    mesh.materials.push_back(ImpostorMaterialData{});
+    mesh.submeshes.push_back({ 0u, static_cast<uint32_t>(mesh.indices.size()), 0u });
     return mesh;
 }
 
@@ -511,10 +538,451 @@ ColoredMeshData ConvertMeshDataToColored(const MeshData& src) {
         dst.vertices.push_back({
             { v.position.x, v.position.y, v.position.z },
             { v.normal.x, v.normal.y, v.normal.z },
-            { 0.76f, 0.79f, 0.84f }
+            { 0.76f, 0.79f, 0.84f },
+            { 0.0f, 0.0f }
         });
     }
+    dst.materials.push_back(ImpostorMaterialData{});
+    dst.submeshes.push_back({ 0u, static_cast<uint32_t>(dst.indices.size()), 0u });
     return dst;
+}
+
+namespace {
+
+std::string ToLowerAscii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+struct ScopedComInit {
+    bool shouldUninit = false;
+    ScopedComInit() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        shouldUninit = SUCCEEDED(hr);
+    }
+    ~ScopedComInit() {
+        if (shouldUninit) {
+            CoUninitialize();
+        }
+    }
+};
+
+bool DecodeImageViaWic(
+    IWICImagingFactory* factory,
+    const std::filesystem::path* filePath,
+    const uint8_t* memoryBytes,
+    size_t memorySize,
+    ImpostorTextureData& outTex) {
+    outTex = {};
+    if (!factory) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+    Microsoft::WRL::ComPtr<IWICStream> stream;
+
+    HRESULT hr = E_FAIL;
+    if (filePath) {
+        hr = factory->CreateDecoderFromFilename(
+            filePath->c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    } else if (memoryBytes && memorySize > 0 && memorySize <= UINT32_MAX) {
+        hr = factory->CreateStream(&stream);
+        if (SUCCEEDED(hr)) {
+            hr = stream->InitializeFromMemory(const_cast<BYTE*>(memoryBytes), static_cast<DWORD>(memorySize));
+        }
+        if (SUCCEEDED(hr)) {
+            hr = factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+        }
+    }
+    if (FAILED(hr) || !decoder) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) {
+        return false;
+    }
+
+    UINT w = 0;
+    UINT h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) || !converter) {
+        return false;
+    }
+    if (FAILED(converter->Initialize(
+            frame.Get(), GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+
+    const uint64_t rowPitch = static_cast<uint64_t>(w) * 4ull;
+    const uint64_t totalBytes = rowPitch * static_cast<uint64_t>(h);
+    if (totalBytes > static_cast<uint64_t>(256ull * 1024ull * 1024ull)) {
+        return false;
+    }
+
+    outTex.width = w;
+    outTex.height = h;
+    outTex.rgba.resize(static_cast<size_t>(totalBytes));
+    if (FAILED(converter->CopyPixels(
+            nullptr, static_cast<UINT>(rowPitch), static_cast<UINT>(totalBytes), outTex.rgba.data()))) {
+        outTex = {};
+        return false;
+    }
+    return true;
+}
+
+void RecomputeMissingNormals(
+    std::vector<ImpostorVertex>& vertices,
+    const std::vector<uint32_t>& indices,
+    uint32_t baseVertex,
+    uint32_t vertexCount,
+    uint32_t baseIndex,
+    uint32_t indexCount) {
+    for (uint32_t i = 0; i < vertexCount; ++i) {
+        vertices[baseVertex + i].normal[0] = 0.0f;
+        vertices[baseVertex + i].normal[1] = 0.0f;
+        vertices[baseVertex + i].normal[2] = 0.0f;
+    }
+    for (uint32_t i = 0; i + 2 < indexCount; i += 3) {
+        const uint32_t i0 = indices[baseIndex + i + 0];
+        const uint32_t i1 = indices[baseIndex + i + 1];
+        const uint32_t i2 = indices[baseIndex + i + 2];
+        const XMVECTOR p0 = XMVectorSet(vertices[i0].position[0], vertices[i0].position[1], vertices[i0].position[2], 0.0f);
+        const XMVECTOR p1 = XMVectorSet(vertices[i1].position[0], vertices[i1].position[1], vertices[i1].position[2], 0.0f);
+        const XMVECTOR p2 = XMVectorSet(vertices[i2].position[0], vertices[i2].position[1], vertices[i2].position[2], 0.0f);
+        XMFLOAT3 fn{};
+        XMStoreFloat3(&fn, XMVector3Cross(p1 - p0, p2 - p0));
+        for (uint32_t idx : { i0, i1, i2 }) {
+            vertices[idx].normal[0] += fn.x;
+            vertices[idx].normal[1] += fn.y;
+            vertices[idx].normal[2] += fn.z;
+        }
+    }
+    for (uint32_t i = 0; i < vertexCount; ++i) {
+        const XMFLOAT3 n = NormalizeSafe({
+            vertices[baseVertex + i].normal[0],
+            vertices[baseVertex + i].normal[1],
+            vertices[baseVertex + i].normal[2],
+        });
+        vertices[baseVertex + i].normal[0] = n.x;
+        vertices[baseVertex + i].normal[1] = n.y;
+        vertices[baseVertex + i].normal[2] = n.z;
+    }
+}
+
+void LoadImpostorGltfNodeRecursive(
+    const cgltf_data* data,
+    const cgltf_node* node,
+    std::unordered_map<uint32_t, std::vector<uint32_t>>& indicesByMaterial,
+    std::vector<ImpostorVertex>& outVertices) {
+    if (!node) {
+        return;
+    }
+
+    if (node->mesh) {
+        float worldArr[16]{};
+        cgltf_node_transform_world(node, worldArr);
+        // cgltf outputs column-major 4x4 matrix
+        const XMMATRIX worldMat(
+            worldArr[0],  worldArr[1],  worldArr[2],  worldArr[3],
+            worldArr[4],  worldArr[5],  worldArr[6],  worldArr[7],
+            worldArr[8],  worldArr[9],  worldArr[10], worldArr[11],
+            worldArr[12], worldArr[13], worldArr[14], worldArr[15]
+        );
+        XMVECTOR det{};
+        const XMMATRIX normalMat = XMMatrixTranspose(XMMatrixInverse(&det, worldMat));
+
+        const cgltf_mesh* mesh = node->mesh;
+        for (cgltf_size p = 0; p < mesh->primitives_count; ++p) {
+            const cgltf_primitive& prim = mesh->primitives[p];
+            if (prim.type != cgltf_primitive_type_triangles) {
+                continue;
+            }
+
+            const cgltf_accessor* posAcc = nullptr;
+            const cgltf_accessor* normAcc = nullptr;
+            const cgltf_accessor* uvAcc = nullptr;
+            const cgltf_accessor* colAcc = nullptr;
+
+            for (cgltf_size a = 0; a < prim.attributes_count; ++a) {
+                const cgltf_attribute& attr = prim.attributes[a];
+                if (attr.type == cgltf_attribute_type_position && attr.index == 0) {
+                    posAcc = attr.data;
+                } else if (attr.type == cgltf_attribute_type_normal && attr.index == 0) {
+                    normAcc = attr.data;
+                } else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) {
+                    uvAcc = attr.data;
+                } else if (attr.type == cgltf_attribute_type_color && attr.index == 0) {
+                    colAcc = attr.data;
+                }
+            }
+            if (!posAcc || posAcc->count == 0) {
+                continue;
+            }
+
+            uint32_t matIdx = 0u;
+            if (prim.material && data->materials && prim.material >= data->materials) {
+                matIdx = static_cast<uint32_t>(prim.material - data->materials) + 1u; // slot 0 = default material
+            }
+
+            const uint32_t baseVertex = static_cast<uint32_t>(outVertices.size());
+            const uint32_t vertCount = static_cast<uint32_t>(posAcc->count);
+            outVertices.resize(static_cast<size_t>(baseVertex) + vertCount);
+
+            for (uint32_t i = 0; i < vertCount; ++i) {
+                float pf[3]{ 0.0f, 0.0f, 0.0f };
+                cgltf_accessor_read_float(posAcc, i, pf, 3);
+                const XMVECTOR wp = XMVector3TransformCoord(XMVectorSet(pf[0], pf[1], pf[2], 1.0f), worldMat);
+
+                ImpostorVertex v{};
+                XMFLOAT3 wpf{};
+                XMStoreFloat3(&wpf, wp);
+                v.position[0] = wpf.x;
+                v.position[1] = wpf.y;
+                v.position[2] = wpf.z;
+
+                if (normAcc && i < normAcc->count) {
+                    float nf[3]{ 0.0f, 1.0f, 0.0f };
+                    cgltf_accessor_read_float(normAcc, i, nf, 3);
+                    const XMVECTOR wn = XMVector3TransformNormal(XMVectorSet(nf[0], nf[1], nf[2], 0.0f), normalMat);
+                    XMFLOAT3 wnf{};
+                    XMStoreFloat3(&wnf, wn);
+                    const XMFLOAT3 nn = NormalizeSafe(wnf);
+                    v.normal[0] = nn.x;
+                    v.normal[1] = nn.y;
+                    v.normal[2] = nn.z;
+                } else {
+                    v.normal[0] = 0.0f;
+                    v.normal[1] = 1.0f;
+                    v.normal[2] = 0.0f;
+                }
+
+                if (uvAcc && i < uvAcc->count) {
+                    float uf[2]{ 0.0f, 0.0f };
+                    cgltf_accessor_read_float(uvAcc, i, uf, 2);
+                    v.uv[0] = uf[0];
+                    v.uv[1] = uf[1];
+                } else {
+                    v.uv[0] = 0.0f;
+                    v.uv[1] = 0.0f;
+                }
+
+                if (colAcc && i < colAcc->count) {
+                    float cf[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
+                    cgltf_accessor_read_float(colAcc, i, cf, 4);
+                    v.color[0] = cf[0];
+                    v.color[1] = cf[1];
+                    v.color[2] = cf[2];
+                } else {
+                    v.color[0] = 1.0f;
+                    v.color[1] = 1.0f;
+                    v.color[2] = 1.0f;
+                }
+
+                outVertices[static_cast<size_t>(baseVertex) + i] = v;
+            }
+
+            std::vector<uint32_t>& matIndices = indicesByMaterial[matIdx];
+            const uint32_t baseIndex = static_cast<uint32_t>(matIndices.size());
+            if (prim.indices) {
+                matIndices.reserve(matIndices.size() + prim.indices->count);
+                for (cgltf_size i = 0; i < prim.indices->count; ++i) {
+                    matIndices.push_back(baseVertex + static_cast<uint32_t>(cgltf_accessor_read_index(prim.indices, i)));
+                }
+            } else {
+                matIndices.reserve(matIndices.size() + vertCount);
+                for (uint32_t i = 0; i < vertCount; ++i) {
+                    matIndices.push_back(baseVertex + i);
+                }
+            }
+
+            if (!normAcc) {
+                RecomputeMissingNormals(
+                    outVertices,
+                    matIndices,
+                    baseVertex,
+                    vertCount,
+                    baseIndex,
+                    static_cast<uint32_t>(matIndices.size()) - baseIndex);
+            }
+        }
+    }
+
+    for (cgltf_size c = 0; c < node->children_count; ++c) {
+        LoadImpostorGltfNodeRecursive(data, node->children[c], indicesByMaterial, outVertices);
+    }
+}
+
+} // namespace
+
+bool LoadImpostorModelFromFile(
+    const std::filesystem::path& filePath,
+    ColoredMeshData& outMesh,
+    std::string* outError) {
+    outMesh = {};
+
+    std::error_code ec;
+    if (!std::filesystem::exists(filePath, ec) || !std::filesystem::is_regular_file(filePath, ec)) {
+        if (outError) *outError = "Model file does not exist: " + filePath.string();
+        return false;
+    }
+
+    const std::string ext = ToLowerAscii(filePath.extension().string());
+    if (ext == ".obj") {
+        MeshData loaded{};
+        if (!MeshLoader::LoadFromFile(filePath, loaded, true, outError)) {
+            return false;
+        }
+        outMesh = ConvertMeshDataToColored(loaded);
+        return true;
+    }
+
+    if (ext != ".glb" && ext != ".gltf") {
+        if (outError) *outError = "Unsupported model format '" + ext + "' (supported: .glb, .gltf, .obj).";
+        return false;
+    }
+
+    cgltf_options options{};
+    cgltf_data* data = nullptr;
+    const std::string pathStr = filePath.string();
+    cgltf_result res = cgltf_parse_file(&options, pathStr.c_str(), &data);
+    if (res != cgltf_result_success || !data) {
+        if (outError) *outError = "cgltf_parse_file failed for: " + pathStr;
+        return false;
+    }
+
+    res = cgltf_load_buffers(&options, data, pathStr.c_str());
+    if (res != cgltf_result_success) {
+        cgltf_free(data);
+        if (outError) *outError = "cgltf_load_buffers failed for: " + pathStr;
+        return false;
+    }
+
+    ScopedComInit comInit;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory;
+    (void)CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+
+    const std::filesystem::path parentDir = filePath.parent_path();
+    std::unordered_map<const cgltf_image*, int32_t> imageToTexIdx;
+
+    auto ensureTextureDecoded = [&](const cgltf_texture* tex) -> int32_t {
+        if (!tex || !tex->image || !wicFactory) {
+            return -1;
+        }
+        const cgltf_image* img = tex->image;
+        const auto it = imageToTexIdx.find(img);
+        if (it != imageToTexIdx.end()) {
+            return it->second;
+        }
+
+        ImpostorTextureData decoded{};
+        bool ok = false;
+        if (img->buffer_view && img->buffer_view->buffer && img->buffer_view->buffer->data) {
+            const uint8_t* ptr = static_cast<const uint8_t*>(img->buffer_view->buffer->data) +
+                                 img->buffer_view->offset;
+            ok = DecodeImageViaWic(wicFactory.Get(), nullptr, ptr, img->buffer_view->size, decoded);
+        } else if (img->uri && img->uri[0] != '\0' && std::strncmp(img->uri, "data:", 5) != 0) {
+            std::filesystem::path texPath = parentDir / std::filesystem::path(img->uri);
+            if (!std::filesystem::exists(texPath, ec)) {
+                // Handle percent-encoded spaces simply if needed
+                std::string unescaped;
+                const char* s = img->uri;
+                for (size_t i = 0; s[i] != '\0'; ++i) {
+                    if (s[i] == '%' && s[i + 1] == '2' && s[i + 2] == '0') {
+                        unescaped.push_back(' ');
+                        i += 2;
+                    } else {
+                        unescaped.push_back(s[i]);
+                    }
+                }
+                texPath = parentDir / std::filesystem::path(unescaped);
+            }
+            ok = DecodeImageViaWic(wicFactory.Get(), &texPath, nullptr, 0, decoded);
+        }
+
+        int32_t idx = -1;
+        if (ok && decoded.width > 0 && decoded.height > 0 && !decoded.rgba.empty()) {
+            idx = static_cast<int32_t>(outMesh.textures.size());
+            outMesh.textures.push_back(std::move(decoded));
+        }
+        imageToTexIdx[img] = idx;
+        return idx;
+    };
+
+    // Slot 0 is default untextured material
+    outMesh.materials.push_back(ImpostorMaterialData{});
+    for (cgltf_size m = 0; m < data->materials_count; ++m) {
+        const cgltf_material& srcMat = data->materials[m];
+        ImpostorMaterialData mat{};
+        if (srcMat.has_pbr_metallic_roughness) {
+            for (int c = 0; c < 4; ++c) {
+                mat.baseColorFactor[c] = srcMat.pbr_metallic_roughness.base_color_factor[c];
+            }
+            mat.albedoTextureIndex = ensureTextureDecoded(
+                srcMat.pbr_metallic_roughness.base_color_texture.texture);
+        }
+        mat.alphaMask = (srcMat.alpha_mode == cgltf_alpha_mode_mask);
+        mat.alphaCutoff = srcMat.alpha_cutoff;
+        mat.doubleSided = (srcMat.double_sided != 0);
+        outMesh.materials.push_back(mat);
+    }
+
+    std::unordered_map<uint32_t, std::vector<uint32_t>> indicesByMaterial;
+    if (data->scene) {
+        for (cgltf_size i = 0; i < data->scene->nodes_count; ++i) {
+            LoadImpostorGltfNodeRecursive(data, data->scene->nodes[i], indicesByMaterial, outMesh.vertices);
+        }
+    } else if (data->scenes_count > 0) {
+        for (cgltf_size i = 0; i < data->scenes[0].nodes_count; ++i) {
+            LoadImpostorGltfNodeRecursive(data, data->scenes[0].nodes[i], indicesByMaterial, outMesh.vertices);
+        }
+    } else {
+        for (cgltf_size i = 0; i < data->nodes_count; ++i) {
+            if (!data->nodes[i].parent) {
+                LoadImpostorGltfNodeRecursive(data, &data->nodes[i], indicesByMaterial, outMesh.vertices);
+            }
+        }
+    }
+
+    cgltf_free(data);
+
+    // Flatten grouped indices into deterministic material-sorted submeshes
+    std::vector<uint32_t> matKeys;
+    matKeys.reserve(indicesByMaterial.size());
+    for (const auto& kv : indicesByMaterial) {
+        if (!kv.second.empty()) {
+            matKeys.push_back(kv.first);
+        }
+    }
+    std::sort(matKeys.begin(), matKeys.end());
+
+    for (uint32_t matIdx : matKeys) {
+        const auto& inds = indicesByMaterial[matIdx];
+        ImpostorSubmesh sub{};
+        sub.indexOffset = static_cast<uint32_t>(outMesh.indices.size());
+        sub.indexCount = static_cast<uint32_t>(inds.size());
+        sub.materialIndex = (matIdx < outMesh.materials.size()) ? matIdx : 0u;
+        outMesh.indices.insert(outMesh.indices.end(), inds.begin(), inds.end());
+        outMesh.submeshes.push_back(sub);
+    }
+
+    if (outMesh.vertices.empty() || outMesh.indices.empty()) {
+        outMesh = {};
+        if (outError) *outError = "Model contained no triangle geometry: " + pathStr;
+        return false;
+    }
+
+    NormalizeColoredMeshToUnitSphere(outMesh);
+    outMesh.sourceLabel = filePath.filename().string();
+    return true;
 }
 
 void BuildForestGridInstances(

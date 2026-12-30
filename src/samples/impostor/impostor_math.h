@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -32,12 +33,36 @@ struct ImpostorVertex {
     float position[3];
     float normal[3];
     float color[3];
+    float uv[2];
 };
-static_assert(sizeof(ImpostorVertex) == 36);
+static_assert(sizeof(ImpostorVertex) == 44);
+
+struct ImpostorTextureData {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+struct ImpostorMaterialData {
+    float baseColorFactor[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
+    float alphaCutoff = 0.5f;
+    bool alphaMask = false;
+    bool doubleSided = true;
+    int32_t albedoTextureIndex = -1;
+};
+
+struct ImpostorSubmesh {
+    uint32_t indexOffset = 0;
+    uint32_t indexCount = 0;
+    uint32_t materialIndex = 0;
+};
 
 struct ColoredMeshData {
     std::vector<ImpostorVertex> vertices;
     std::vector<uint32_t> indices;
+    std::vector<ImpostorSubmesh> submeshes;
+    std::vector<ImpostorMaterialData> materials;
+    std::vector<ImpostorTextureData> textures;
     DirectX::XMFLOAT3 boundsCenter{ 0.0f, 0.0f, 0.0f };
     float boundsRadius = 1.0f;
     std::string sourceLabel;
@@ -74,6 +99,13 @@ StripBounds4Bit UnionStripBounds(StripBounds4Bit a, StripBounds4Bit b);
 ColoredMeshData GenerateProceduralPalmTree();
 ColoredMeshData GenerateProceduralConiferTree();
 ColoredMeshData ConvertMeshDataToColored(const MeshData& src);
+
+// Textured multi-material glTF/glb loader (with .obj fallback via MeshLoader)
+bool LoadImpostorModelFromFile(
+    const std::filesystem::path& filePath,
+    ColoredMeshData& outMesh,
+    std::string* outError = nullptr
+);
 
 // Forest grid instancing layout (1..32 per side, up to 1,024 instances)
 void BuildForestGridInstances(
