@@ -56,6 +56,10 @@ add_library(gfxbox_core STATIC
     src/samples/impostor/impostor_math.cpp
     src/samples/impostor/impostor_sample.h
     src/samples/impostor/impostor_sample.cpp
+    src/samples/shadow_csm/shadow_csm_math.h
+    src/samples/shadow_csm/shadow_csm_math.cpp
+    src/samples/shadow_csm/shadow_csm_sample.h
+    src/samples/shadow_csm/shadow_csm_sample.cpp
 )
 
 # Opt-in utilities for experiments that choose to use them (kept separate from thin core).
@@ -335,6 +339,41 @@ gfxbox_register_shader(
     PROFILE "ps_6_0"
 )
 
+gfxbox_stage_shader_file(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_common.hlsli"
+    DEST_REL "shadow_csm/shadow_csm_common.hlsli"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_depth.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_depth.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_main.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_main.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_main.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_main.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_overlay.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_overlay.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_overlay.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_overlay.hlsl"
+    ENTRY "PSCascadePreview"
+    PROFILE "ps_6_0"
+)
+
 add_executable(gfxbox WIN32
     src/main.cpp
 )
@@ -384,6 +423,9 @@ set_tests_properties(cli.list_meshlet_lod PROPERTIES PASS_REGULAR_EXPRESSION "me
 add_test(NAME cli.list_impostor COMMAND gfxbox --list)
 set_tests_properties(cli.list_impostor PROPERTIES PASS_REGULAR_EXPRESSION "impostor")
 
+add_test(NAME cli.list_shadow_csm COMMAND gfxbox --list)
+set_tests_properties(cli.list_shadow_csm PROPERTIES PASS_REGULAR_EXPRESSION "shadow_csm")
+
 add_test(NAME cli.invalid_sample COMMAND gfxbox --sample does_not_exist)
 set_tests_properties(cli.invalid_sample PROPERTIES WILL_FAIL TRUE)
 
@@ -419,3 +461,4 @@ gfxbox_add_sample_smoke_test(ID hello_triangle EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID meshlet EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID meshlet_lod EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID impostor EXPECT_NON_UNIFORM ON)
+gfxbox_add_sample_smoke_test(ID shadow_csm EXPECT_NON_UNIFORM ON)

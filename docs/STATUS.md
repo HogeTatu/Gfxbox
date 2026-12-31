@@ -1,43 +1,38 @@
 ﻿# Project Status
 
 ## Current Phase
-- Baseline Sync 完了（既存実装を `docs/REQUIREMENTS.md` / `docs/STATUS.md` 管理体制へ移行）
+- `shadow_csm` Phase 1 完了（`exp/shadow_csm` ブランチ: CSM + Hard / PCF / PCSS + プロシージャル検証シーン + 外部モデル差し替え + GPU A/B 計測）
 
 ## Implemented Architecture & Key Files
 - Core (`src/core/`):
-  - `Window` (`window.*`): Win32 ウィンドウ生成・イベント処理
-  - `GfxContext` (`gfx_context.*`): D3D12 デバイス・キュー・スワップチェーン・フレーム同期
-  - `ImGuiLayer` (`imgui_layer.*`): Dear ImGui 統合
-  - `ShaderCompiler` (`shader_compiler.*`): DXC による HLSL コンパイル
-  - `D3D12Diagnostics` (`d3d12_diagnostics.*`): InfoQueue / Live Object 検証
-  - `ScreenCapture` (`screen_capture.*`): PNG バックバッファ保存・一様性解析
-  - `FrameTimer` (`frame_timer.h`), `ISample` (`sample.h`)
+  - `Window` (`window.*`), `GfxContext` (`gfx_context.*`), `ImGuiLayer` (`imgui_layer.*`), `ShaderCompiler` (`shader_compiler.*`), `D3D12Diagnostics` (`d3d12_diagnostics.*`), `ScreenCapture` (`screen_capture.*`), `FrameTimer` (`frame_timer.h`), `ISample` (`sample.h`)
 - App (`src/app/`):
-  - `App` (`app.*`): ライフサイクル・サンプル切替・オーバーレイ・VSync 制御
-  - `BootMenu` (`boot_menu.*`): 検索・タグフィルタ付きサンプル選択 UI
-  - `cli_options.*`: `-s/--sample`, `--list`, `-h/--help`, `--frames`, `--screenshot`, `--strict-d3d12`, `--warp`, `--no-ui`
-  - `SampleRegistry` (`sample_registry.*`): サンプル登録・生成管理
+  - `App` (`app.*`), `BootMenu` (`boot_menu.*`), `cli_options.*`, `SampleRegistry` (`sample_registry.*`)
 - Optional Utils (`src/utils/`):
-  - `OrbitFlyCamera` (`camera.*`): Orbit / Fly 操作・フラスタム抽出
-  - `MeshLoader` (`mesh_loader.*`): Icosphere 生成・glTF/GLB/OBJ 読込・`assets/external/` 走査
-  - `GpuPassProfiler` / `GpuAbBenchmark` (`gpu_profiler.*`): タイムスタンプ・パイプライン統計・A/B 比較
-  - `GpuTimer` (`gpu_timer.*`), `BuildGridInstances` (`grid_instances.*`: N×N XZ 配置), `shaders/traditional_mesh.hlsl`
-- Samples (`src/samples/`, `register_samples.cpp` で 5 件登録):
-  - `clear_color`: スワップチェーンの動的クリア色変更（最小構成）
-  - `hello_triangle`: DXC コンパイル HLSL（VS/PS）による RGB 三角形描画と ImGui 制御
-  - `meshlet`: Amplification + Mesh Shader、meshoptimizer クラスタリング、GPU カリング、固定フラスタム可視化、Traditional 比較
-  - `meshlet_lod`: Nanite 風 Cluster LOD DAG（meshoptimizer 階層・ディスクキャッシュ v2）、GPU Compute カット/カリング、`ExecuteIndirect` Mesh Shader 描画
-  - `impostor`: GPU ベイク Impostor（Billboard / Cylindrical / Hemi-Oct / Full-Oct）、3 フレームブレンド、Depth Parallax、8-Strip シルエット最適化・Overdraw 比較
+  - `OrbitFlyCamera` (`camera.*`), `MeshLoader` (`mesh_loader.*`), `GpuPassProfiler` / `GpuAbBenchmark` (`gpu_profiler.*`), `GpuTimer` (`gpu_timer.*`), `BuildGridInstances` (`grid_instances.*`), `shaders/traditional_mesh.hlsl`
+- Samples (`src/samples/`, `register_samples.cpp` で 6 件登録):
+  - `clear_color`: スワップチェーンの動的クリア色変更
+  - `hello_triangle`: DXC コンパイル HLSL（VS/PS）による RGB 三角形描画
+  - `meshlet`: Amplification + Mesh Shader、meshoptimizer クラスタリング、GPU カリング、Traditional 比較
+  - `meshlet_lod`: Nanite 風 Cluster LOD DAG（キャッシュ v2）、GPU Compute カット/カリング、`ExecuteIndirect` Mesh Shader 描画
+  - `impostor`: GPU ベイク Impostor（Billboard / Cylindrical / Hemi-Oct / Full-Oct）、3 フレームブレンド、Depth Parallax、8-Strip 最適化・Overdraw 比較
+  - `shadow_csm` (`src/samples/shadow_csm/`):
+    - `shadow_csm_math.{h,cpp}`: PSSM Practical Split CSM、Texel Snapping、Pancaking 用ライト正射影、プロシージャル検証シーン（地面・接地柱・アーチ・階段/斜面・縦柵・浮遊キャスター）、ヒーロー正規化/接地
+    - `shadow_csm_sample.{h,cpp}`: `Texture2DArray` (`R32_TYPELESS`, 4 slices, 512/1024/2048)、`Hard` / `PCF` (Poisson 16/32 + IGN) / `PCSS` (Blocker Search 8/16 + 可変半径 PCF)、独立バイアス制御、カスケード境界ブレンド、`ShadowVizMode` 5 種（2x2 Preview 含む）、外部モデル差し替え（`assets/external/` + Rescan + パス指定）、`GpuPassProfiler` (2 pass) & `GpuAbBenchmark` (`PCSS vs PCF`, `PCF vs Hard`)
+    - `shadow_csm_common.hlsli` / `shadow_csm_depth.hlsl` / `shadow_csm_main.hlsl` / `shadow_csm_overlay.hlsl`: SM 6.0 (`vs_6_0` / `ps_6_0`) 標準ラスタ構成（WARP 互換）
 - Verification (`scripts/verify.ps1`, `tests/test_main.cpp`):
-  - `verify.ps1` が CMake 構成 (`vs2026-x64`)・ビルド・CTest を一括実行
-  - `gfxbox_tests` は `--suite unit`, `--suite shaders` (30 エントリポイント + 異常系), `--suite d3d12` (動的リビルド・リサイズ・Meshlet/LOD/Impostor 回帰・InfoQueue/LiveObject), `--verify-png` を提供
+  - `gfxbox_tests`: `--suite unit` (CSM 分割単調性・`lambda=0/1`・Texel Snapping 位相不変性・シーン検証追加), `--suite shaders` (35 エントリポイント + 異常系), `--suite d3d12` (`ShadowCsmSample` 手法/プレビュー/解像度/リサイズ回帰追加)
 
 ## Design Decisions & Deviations
-- `REQUIREMENTS.md` を `docs/REQUIREMENTS.md` へ一本化し、Phase 1 完了済みマイルストーンを除去して進捗管理を `docs/STATUS.md` へ集約。
-- `src/app/cli_options.cpp` に実装済みの `--no-ui` および `-h`（`--help` 短縮形）を `docs/REQUIREMENTS.md` へ追記して仕様と実コードを整合。
-- Phase 1 基盤に加え、Phase 2 相当の 3 サンプル（`meshlet`, `meshlet_lod`, `impostor`）および任意ユーティリティ群（`src/utils/`）が実装済み。
+- `src/core/`・`src/app/`・`src/utils/camera.h`・既存 5 サンプルは一切変更せず、Thin Core 原則と実験ディレクトリ完結を維持。
+- `shadow_csm` Phase 1 は SM 6.0 標準ラスタ構成に絞り、EVSM4（モーメント配列・Compute 分離ブラー）は Phase 2 スコープとして分離。
+- ヒーロー枠はデフォルトで `MeshLoader::GenerateIcosphere(4)` を正規化・接地配置（台座 `y=0.02`）。外部モデル未配置環境でも自動テストは非依存で通過。
+- Pass 0 Shadow Depth Pass は `DepthClipEnable = FALSE` で pancaking クリップを防止し、静的サンプラは Comparison Linear Clamp (`LESS_EQUAL`) と Point Clamp を使用。
 
 ## Measurements & Next TODO
-- 検証メモ: 今回はドキュメント移行のみのため、ビルドおよび `scripts/verify.ps1` 実行は省略（実コード・ビルド定義の差分なし）。
-- 既知の制約・前提: 外部 3D モデルは `assets/external/` へローカル配置（`.gitignore` 除外・非コミット）。未配置環境でもプロシージャルジオメトリ（Icosphere・プロシージャル樹木）へフォールバックし、CTest が外部アセット非依存で通過する前提（取得先は `assets/README.md` 参照）。
-- Next TODO: 次フェーズ（新規サンプルまたは既存サンプル改修）の設計着手。
+- Verification (2026-12-31, Debug / `vs2026-x64`):
+  - `pwsh -File .\scripts\verify.ps1`: ビルド警告 0 / エラー 0、CTest `19/19 passed` (`100%`, 13.72 sec)
+  - `gfxbox.exe --sample shadow_csm --frames 5 --strict-d3d12 --warp --no-ui`: 終了コード 0（D3D12 Error / Live Object なし）
+  - スクリーンショット目視確認済み: `build/vs2026-x64/artifacts/test_shadow_csm.png`, `test_shadow_csm_preview.png`（4 カスケード深度・PCSS 接地硬化・縦柵・アーチ・浮遊キャスター正常描画）
+- 既知の制約・前提: 外部 3D モデルは `assets/external/` へローカル配置（`.gitignore` 除外・非コミット）。
+- Next TODO: `shadow_csm` Phase 2 — EVSM4（モーメント配列生成＋Compute 分離ブラー）の追加、`ShadowFilterMethod` および A/B 比較プリセットの拡張。

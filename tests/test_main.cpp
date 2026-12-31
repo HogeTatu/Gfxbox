@@ -14,6 +14,8 @@
 #include "samples/meshlet_lod/cluster_lod_builder.h"
 #include "samples/meshlet_lod/meshlet_lod_sample.h"
 #include "samples/register_samples.h"
+#include "samples/shadow_csm/shadow_csm_math.h"
+#include "samples/shadow_csm/shadow_csm_sample.h"
 #include "utils/camera.h"
 #include "utils/gpu_profiler.h"
 #include "utils/grid_instances.h"
@@ -139,12 +141,14 @@ void RunUnitTests() {
         GFX_EXPECT(registry.Find("meshlet") != nullptr);
         GFX_EXPECT(registry.Find("meshlet_lod") != nullptr);
         GFX_EXPECT(registry.Find("impostor") != nullptr);
+        GFX_EXPECT(registry.Find("shadow_csm") != nullptr);
         GFX_EXPECT(registry.Find("does_not_exist") == nullptr);
         GFX_EXPECT(registry.Create("clear_color") != nullptr);
         GFX_EXPECT(registry.Create("hello_triangle") != nullptr);
         GFX_EXPECT(registry.Create("meshlet") != nullptr);
         GFX_EXPECT(registry.Create("meshlet_lod") != nullptr);
         GFX_EXPECT(registry.Create("impostor") != nullptr);
+        GFX_EXPECT(registry.Create("shadow_csm") != nullptr);
 
         SampleEntry dup{};
         dup.info.id = "clear_color";
@@ -409,6 +413,98 @@ void RunUnitTests() {
         for (uint32_t idx : conifer.indices) GFX_EXPECT(idx < conifer.vertices.size());
     }
 
+    // 13. Shadow CSM split computation, texel snapping invariance, and procedural scene geometry
+    {
+        using namespace DirectX;
+
+        const XMMATRIX proj = XMMatrixPerspectiveFovRH(XMConvertToRadians(50.0f), 16.0f / 9.0f, 0.1f, 100.0f);
+        const XMMATRIX viewA = XMMatrixLookToRH(
+            XMVectorSet(0.0f, 4.0f, 12.0f, 0.0f),
+            XMVector3Normalize(XMVectorSet(0.0f, -0.3f, -1.0f, 0.0f)),
+            XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
+        const XMMATRIX viewB = XMMatrixLookToRH(
+            XMVectorSet(1.37f, 3.57f, 14.81f, 0.0f),
+            XMVector3Normalize(XMVectorSet(0.0f, -0.3f, -1.0f, 0.0f)),
+            XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
+
+        CsmComputeParams pUni{};
+        XMStoreFloat4x4(&pUni.cameraView, viewA);
+        XMStoreFloat4x4(&pUni.cameraProj, proj);
+        pUni.cameraNear = 0.1f;
+        pUni.cameraFar = 100.0f;
+        pUni.maxShadowDistance = 60.0f;
+        pUni.cascadeCount = 4;
+        pUni.shadowMapResolution = 1024;
+        pUni.enableTexelSnapping = true;
+
+        // lambda = 0 -> uniform splits
+        pUni.splitLambda = 0.0f;
+        const auto cUni = ComputeCsmCascades(pUni);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const float expectedFar = 0.1f + (60.0f - 0.1f) * (static_cast<float>(i + 1) / 4.0f);
+            GFX_EXPECT(std::abs(cUni[i].splitFar - expectedFar) < 1e-3f);
+            GFX_EXPECT(cUni[i].splitFar > cUni[i].splitNear);
+            GFX_EXPECT(cUni[i].texelWorldSize > 0.0f);
+            if (i > 0) {
+                GFX_EXPECT(std::abs(cUni[i].splitNear - cUni[i - 1].splitFar) < 1e-4f);
+            }
+        }
+
+        // lambda = 1 -> logarithmic splits
+        CsmComputeParams pLog = pUni;
+        pLog.splitLambda = 1.0f;
+        const auto cLog = ComputeCsmCascades(pLog);
+        for (uint32_t i = 0; i < 4; ++i) {
+            const float expectedFar = 0.1f * std::pow(60.0f / 0.1f, static_cast<float>(i + 1) / 4.0f);
+            GFX_EXPECT(std::abs(cLog[i].splitFar - expectedFar) < 1e-3f);
+            GFX_EXPECT(cLog[i].splitFar > cLog[i].splitNear);
+        }
+
+        // Practical lambda = 0.65 -> texel phase invariance under camera translation
+        CsmComputeParams pA = pUni;
+        pA.splitLambda = 0.65f;
+        CsmComputeParams pB = pA;
+        XMStoreFloat4x4(&pB.cameraView, viewB);
+
+        const auto cA = ComputeCsmCascades(pA);
+        const auto cB = ComputeCsmCascades(pB);
+        const XMVECTOR probe = XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
+        for (uint32_t i = 0; i < 4; ++i) {
+            GFX_EXPECT(std::abs(cA[i].orthoWidth - cB[i].orthoWidth) < 1e-3f);
+            const XMVECTOR ndcA = XMVector3TransformCoord(probe, XMLoadFloat4x4(&cA[i].lightViewProj));
+            const XMVECTOR ndcB = XMVector3TransformCoord(probe, XMLoadFloat4x4(&cB[i].lightViewProj));
+            const float texAX = (XMVectorGetX(ndcA) * 0.5f + 0.5f) * static_cast<float>(pA.shadowMapResolution);
+            const float texAY = (0.5f - XMVectorGetY(ndcA) * 0.5f) * static_cast<float>(pA.shadowMapResolution);
+            const float texBX = (XMVectorGetX(ndcB) * 0.5f + 0.5f) * static_cast<float>(pB.shadowMapResolution);
+            const float texBY = (0.5f - XMVectorGetY(ndcB) * 0.5f) * static_cast<float>(pB.shadowMapResolution);
+            const float dx = texBX - texAX;
+            const float dy = texBY - texAY;
+            GFX_EXPECT(std::abs(dx - std::round(dx)) < 5e-3f);
+            GFX_EXPECT(std::abs(dy - std::round(dy)) < 5e-3f);
+        }
+
+        // Procedural scene, floating caster, and hero normalization/grounding
+        const ShadowSceneMesh scene = GenerateShadowTestScene();
+        GFX_EXPECT(!scene.vertices.empty());
+        GFX_EXPECT(!scene.indices.empty() && (scene.indices.size() % 3 == 0));
+        for (uint32_t idx : scene.indices) GFX_EXPECT(idx < scene.vertices.size());
+        GFX_EXPECT(scene.boundsMax.x > scene.boundsMin.x);
+        GFX_EXPECT(scene.boundsMax.y > scene.boundsMin.y);
+        GFX_EXPECT(scene.boundsMax.z > scene.boundsMin.z);
+
+        const ShadowSceneMesh caster = GenerateFloatingCasterMesh();
+        GFX_EXPECT(!caster.vertices.empty());
+        GFX_EXPECT(!caster.indices.empty() && (caster.indices.size() % 3 == 0));
+        for (uint32_t idx : caster.indices) GFX_EXPECT(idx < caster.vertices.size());
+
+        const MeshData ico = MeshLoader::GenerateIcosphere(4);
+        const ShadowSceneMesh hero = BuildHeroMeshFromMeshData(ico, 2.6f, { 0.0f, 0.0f, 0.0f });
+        GFX_EXPECT(hero.vertices.size() == ico.vertices.size());
+        GFX_EXPECT(hero.indices.size() == ico.indices.size());
+        GFX_EXPECT(std::abs(hero.boundsMin.y) < 1e-3f);
+        GFX_EXPECT(hero.boundsMax.y > 2.0f && hero.boundsMax.y <= 2.61f);
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -455,6 +551,11 @@ void RunShaderTests() {
         { "impostor/impostor_overlay.hlsl", "VSMain", "vs_6_0" },
         { "impostor/impostor_overlay.hlsl", "PSAtlasPreview", "ps_6_0" },
         { "impostor/impostor_overlay.hlsl", "PSOverdrawResolve", "ps_6_0" },
+        { "shadow_csm/shadow_csm_depth.hlsl", "VSMain", "vs_6_0" },
+        { "shadow_csm/shadow_csm_main.hlsl", "VSMain", "vs_6_0" },
+        { "shadow_csm/shadow_csm_main.hlsl", "PSMain", "ps_6_0" },
+        { "shadow_csm/shadow_csm_overlay.hlsl", "VSMain", "vs_6_0" },
+        { "shadow_csm/shadow_csm_overlay.hlsl", "PSCascadePreview", "ps_6_0" },
     };
 
     for (const auto& target : kTargets) {
@@ -803,6 +904,72 @@ void RunD3D12RegressionTests() {
 
         gfx.WaitForGpuIdle();
         imp.OnShutdown(gfx);
+    }
+
+    // Exercise ShadowCsmSample: Hard/PCF/PCSS switches, preview overlay, resolution rebuilds, and resize.
+    {
+        ShadowCsmSample csm;
+        GFX_EXPECT(csm.OnInit(gfx));
+        csm.OnResize(gfx, 800, 450);
+
+        auto renderCsmFrames = [&](uint32_t count, const std::filesystem::path* shotPath = nullptr) {
+            for (uint32_t i = 0; i < count; ++i) {
+                window.PollEvents();
+                timer.Tick();
+                imgui.BeginFrame();
+                csm.OnGui(gfx);
+
+                FrameContext frame{};
+                GFX_EXPECT(gfx.BeginFrame(frame));
+                frame.deltaSeconds = timer.DeltaSeconds();
+                frame.elapsedSeconds = timer.ElapsedSeconds();
+                frame.sampleFrameCount = i;
+                csm.OnUpdate(frame);
+                csm.OnRender(gfx, frame);
+                imgui.Render(frame.cmdList, frame.backBufferRtv);
+                std::string capErr;
+                const bool take = (shotPath != nullptr && i + 1 == count);
+                GFX_EXPECT(gfx.EndFrame(false, take ? shotPath : nullptr, &capErr));
+            }
+        };
+
+        const std::filesystem::path pcssShot = std::filesystem::path("artifacts") / "test_shadow_csm_pcss.png";
+        csm.SetFilterMethod(ShadowFilterMethod::Pcss);
+        csm.SetVizMode(ShadowVizMode::Shaded);
+        renderCsmFrames(4, &pcssShot);
+        GFX_EXPECT(csm.Profiler().Metrics(0).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(1).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(0).iaPrimitives > 0);
+        GFX_EXPECT(csm.Profiler().Metrics(1).iaPrimitives > 0);
+        VerifyPngFile(pcssShot, true);
+
+        csm.SetFilterMethod(ShadowFilterMethod::Pcf);
+        renderCsmFrames(3, nullptr);
+        csm.SetFilterMethod(ShadowFilterMethod::Hard);
+        renderCsmFrames(3, nullptr);
+
+        const std::filesystem::path previewShot = std::filesystem::path("artifacts") / "test_shadow_csm_preview.png";
+        csm.SetVizMode(ShadowVizMode::ShadowMapPreview);
+        renderCsmFrames(3, &previewShot);
+        VerifyPngFile(previewShot, true);
+
+        csm.SetVizMode(ShadowVizMode::Shaded);
+        csm.SetFilterMethod(ShadowFilterMethod::Pcss);
+        GFX_EXPECT(csm.SetShadowMapResolution(gfx, 512));
+        GFX_EXPECT(csm.ShadowMapResolution() == 512u);
+        renderCsmFrames(2, nullptr);
+
+        GFX_EXPECT(csm.SetShadowMapResolution(gfx, 2048));
+        GFX_EXPECT(csm.ShadowMapResolution() == 2048u);
+        renderCsmFrames(2, nullptr);
+
+        GFX_EXPECT(gfx.Resize(640, 360));
+        csm.OnResize(gfx, 640, 360);
+        GFX_EXPECT(csm.SetShadowMapResolution(gfx, 1024));
+        renderCsmFrames(2, nullptr);
+
+        gfx.WaitForGpuIdle();
+        csm.OnShutdown(gfx);
     }
 
     imgui.Shutdown();
