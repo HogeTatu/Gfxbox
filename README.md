@@ -72,6 +72,11 @@ You can also open the repository folder directly in Visual Studio 2026 (or open 
 
 See [docs/ADDING_SAMPLE.md](docs/ADDING_SAMPLE.md).
 
+## Documentation
+
+- Requirements & design philosophy: [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
+- Current project status & baseline: [docs/STATUS.md](docs/STATUS.md)
+
 ## Note
 This repository is a personal graphics research sandbox.
 Breaking changes, refactoring, and experimental code are pushed without notice.
