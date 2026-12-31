@@ -296,19 +296,26 @@ ShadowSceneMesh GenerateShadowTestScene() {
     const XMFLOAT3 groundCol{ 0.68f, 0.69f, 0.70f };
     const XMFLOAT3 plinthCol{ 0.56f, 0.57f, 0.60f };
 
-    // Wide ground plane (y = 0, top face flagged for procedural grid/checker)
-    AppendQuad(
-        mesh,
-        { -24.0f, 0.0f,  24.0f },
-        {  24.0f, 0.0f,  24.0f },
-        {  24.0f, 0.0f, -24.0f },
-        { -24.0f, 0.0f, -24.0f },
-        { 0.0f, 1.0f, 0.0f },
-        groundCol,
-        1u);
+    // Sealed ground slab [-24, 24] x [-0.5, 0.0] (single top face at y = 0 to avoid Z-fighting)
+    {
+        const float x0 = -24.0f, x1 = 24.0f;
+        const float y0 = -0.5f, y1 = 0.0f;
+        const float z0 = -24.0f, z1 = 24.0f;
+        const XMFLOAT3 slabCol{ 0.30f, 0.31f, 0.33f };
 
-    // Subtle thin base slab under ground to keep shadow casters sealed
-    AppendBox(mesh, { -24.0f, -0.5f, -24.0f }, { 24.0f, -0.002f, 24.0f }, { 0.30f, 0.31f, 0.33f }, 0u);
+        // +Y top face (procedural grid/checker)
+        AppendQuad(mesh, { x0, y1, z1 }, { x1, y1, z1 }, { x1, y1, z0 }, { x0, y1, z0 }, { 0, 1, 0 }, groundCol, 1u);
+        // -Y bottom face
+        AppendQuad(mesh, { x0, y0, z0 }, { x1, y0, z0 }, { x1, y0, z1 }, { x0, y0, z1 }, { 0, -1, 0 }, slabCol, 0u);
+        // +X
+        AppendQuad(mesh, { x1, y0, z1 }, { x1, y0, z0 }, { x1, y1, z0 }, { x1, y1, z1 }, { 1, 0, 0 }, slabCol, 0u);
+        // -X
+        AppendQuad(mesh, { x0, y0, z0 }, { x0, y0, z1 }, { x0, y1, z1 }, { x0, y1, z0 }, { -1, 0, 0 }, slabCol, 0u);
+        // +Z
+        AppendQuad(mesh, { x0, y0, z1 }, { x1, y0, z1 }, { x1, y1, z1 }, { x0, y1, z1 }, { 0, 0, 1 }, slabCol, 0u);
+        // -Z
+        AppendQuad(mesh, { x1, y0, z0 }, { x0, y0, z0 }, { x0, y1, z0 }, { x1, y1, z0 }, { 0, 0, -1 }, slabCol, 0u);
+    }
 
     // Low circular-ish pedestal ring under hero slot (keeps hero visually anchored at y = 0)
     AppendBox(mesh, { -1.8f, 0.0f, -1.8f }, { 1.8f, 0.02f, 1.8f }, plinthCol, 0u);
