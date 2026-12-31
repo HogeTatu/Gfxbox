@@ -6,6 +6,7 @@
 #include "samples/meshlet/meshlet_sample.h"
 #include "samples/meshlet_lod/meshlet_lod_sample.h"
 #include "samples/shadow_csm/shadow_csm_sample.h"
+#include "samples/virtual_shadow_map/vsm_sample.h"
 
 namespace gfxbox {
 
@@ -16,6 +17,7 @@ void RegisterAllSamples(SampleRegistry& registry) {
     registry.Register(MakeMeshletLodSample());
     registry.Register(MakeImpostorSample());
     registry.Register(MakeShadowCsmSample());
+    registry.Register(MakeVirtualShadowMapSample());
 }
 
 } // namespace gfxbox

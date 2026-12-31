@@ -16,6 +16,8 @@
 #include "samples/register_samples.h"
 #include "samples/shadow_csm/shadow_csm_math.h"
 #include "samples/shadow_csm/shadow_csm_sample.h"
+#include "samples/virtual_shadow_map/vsm_math.h"
+#include "samples/virtual_shadow_map/vsm_sample.h"
 #include "utils/camera.h"
 #include "utils/gpu_profiler.h"
 #include "utils/grid_instances.h"
@@ -142,6 +144,7 @@ void RunUnitTests() {
         GFX_EXPECT(registry.Find("meshlet_lod") != nullptr);
         GFX_EXPECT(registry.Find("impostor") != nullptr);
         GFX_EXPECT(registry.Find("shadow_csm") != nullptr);
+        GFX_EXPECT(registry.Find("virtual_shadow_map") != nullptr);
         GFX_EXPECT(registry.Find("does_not_exist") == nullptr);
         GFX_EXPECT(registry.Create("clear_color") != nullptr);
         GFX_EXPECT(registry.Create("hello_triangle") != nullptr);
@@ -149,6 +152,7 @@ void RunUnitTests() {
         GFX_EXPECT(registry.Create("meshlet_lod") != nullptr);
         GFX_EXPECT(registry.Create("impostor") != nullptr);
         GFX_EXPECT(registry.Create("shadow_csm") != nullptr);
+        GFX_EXPECT(registry.Create("virtual_shadow_map") != nullptr);
 
         SampleEntry dup{};
         dup.info.id = "clear_color";
@@ -554,6 +558,106 @@ void RunUnitTests() {
         GFX_EXPECT(lbr2 >= lbr5 - 1e-5f);
     }
 
+    // 14. Virtual Shadow Maps (Clipmap VSM) math, page remap, and validation scene tests
+    {
+        using namespace DirectX;
+
+        VsmClipmapParams pA{};
+        pA.cameraPos = { 0.0f, 5.0f, 10.0f };
+        pA.level0WorldSize = 16.0f;
+        pA.levelCount = 4;
+
+        VsmClipmapParams pB = pA;
+        pB.cameraPos = { 3.73f, 5.0f, 14.19f };
+
+        const auto lvA = ComputeVsmClipmaps(pA);
+        const auto lvB = ComputeVsmClipmaps(pB);
+
+        const XMVECTOR probe = XMVectorSet(1.25f, 0.5f, -2.5f, 1.0f);
+        for (uint32_t lv = 0; lv < 4; ++lv) {
+            const float expectedWorldSize = 16.0f * static_cast<float>(1u << lv);
+            GFX_EXPECT(std::abs(lvA[lv].worldSize - expectedWorldSize) < 1e-4f);
+            GFX_EXPECT(std::abs(lvA[lv].pageWorldSize - expectedWorldSize / static_cast<float>(kVsmVirtualPagesPerAxis)) < 1e-4f);
+            GFX_EXPECT(std::abs(lvA[lv].texelWorldSize - expectedWorldSize / static_cast<float>(kVsmVirtualPagesPerAxis * kVsmPageSize)) < 1e-6f);
+            if (lv > 0) {
+                GFX_EXPECT(std::abs(lvA[lv].worldSize - lvA[lv - 1].worldSize * 2.0f) < 1e-4f);
+            }
+
+            // Page-unit snapping invariance: world probe shifts by exact integer virtual pages
+            const XMVECTOR ndcA = XMVector3TransformCoord(probe, XMLoadFloat4x4(&lvA[lv].lightViewProj));
+            const XMVECTOR ndcB = XMVector3TransformCoord(probe, XMLoadFloat4x4(&lvB[lv].lightViewProj));
+            const float pageAX = (XMVectorGetX(ndcA) * 0.5f + 0.5f) * static_cast<float>(kVsmVirtualPagesPerAxis);
+            const float pageAY = (0.5f - XMVectorGetY(ndcA) * 0.5f) * static_cast<float>(kVsmVirtualPagesPerAxis);
+            const float pageBX = (XMVectorGetX(ndcB) * 0.5f + 0.5f) * static_cast<float>(kVsmVirtualPagesPerAxis);
+            const float pageBY = (0.5f - XMVectorGetY(ndcB) * 0.5f) * static_cast<float>(kVsmVirtualPagesPerAxis);
+            const float dpx = pageBX - pageAX;
+            const float dpy = pageBY - pageAY;
+            GFX_EXPECT(std::abs(dpx - std::round(dpx)) < 5e-3f);
+            GFX_EXPECT(std::abs(dpy - std::round(dpy)) < 5e-3f);
+        }
+
+        // Verify 4 corners of virtual page (vx=5, vy=12) remap to exact corners of physical tile (px=3, py=7) in 16x16 pool
+        const uint32_t vx = 5u, vy = 12u, px = 3u, py = 7u, poolPages = 16u;
+        const float u0 = static_cast<float>(vx) / static_cast<float>(kVsmVirtualPagesPerAxis);
+        const float u1 = static_cast<float>(vx + 1u) / static_cast<float>(kVsmVirtualPagesPerAxis);
+        const float v0 = static_cast<float>(vy) / static_cast<float>(kVsmVirtualPagesPerAxis);
+        const float v1 = static_cast<float>(vy + 1u) / static_cast<float>(kVsmVirtualPagesPerAxis);
+        const XMFLOAT2 lightCorners[4] = {
+            { u0 * 2.0f - 1.0f, 1.0f - v0 * 2.0f }, // TL
+            { u1 * 2.0f - 1.0f, 1.0f - v0 * 2.0f }, // TR
+            { u0 * 2.0f - 1.0f, 1.0f - v1 * 2.0f }, // BL
+            { u1 * 2.0f - 1.0f, 1.0f - v1 * 2.0f }, // BR
+        };
+        const XMFLOAT2 expectedLocal[4] = {
+            { -1.0f,  1.0f },
+            {  1.0f,  1.0f },
+            { -1.0f, -1.0f },
+            {  1.0f, -1.0f },
+        };
+        const float pu0 = static_cast<float>(px) / static_cast<float>(poolPages);
+        const float pu1 = static_cast<float>(px + 1u) / static_cast<float>(poolPages);
+        const float pv0 = static_cast<float>(py) / static_cast<float>(poolPages);
+        const float pv1 = static_cast<float>(py + 1u) / static_cast<float>(poolPages);
+        const XMFLOAT2 expectedPool[4] = {
+            { pu0 * 2.0f - 1.0f, 1.0f - pv0 * 2.0f },
+            { pu1 * 2.0f - 1.0f, 1.0f - pv0 * 2.0f },
+            { pu0 * 2.0f - 1.0f, 1.0f - pv1 * 2.0f },
+            { pu1 * 2.0f - 1.0f, 1.0f - pv1 * 2.0f },
+        };
+        for (int i = 0; i < 4; ++i) {
+            const XMFLOAT2 loc = ComputeVsmPageLocalNdc(lightCorners[i], vx, vy);
+            GFX_EXPECT(std::abs(loc.x - expectedLocal[i].x) < 1e-4f);
+            GFX_EXPECT(std::abs(loc.y - expectedLocal[i].y) < 1e-4f);
+            const XMFLOAT2 pool = RemapVsmPageLocalToPoolNdc(loc, px, py, poolPages);
+            GFX_EXPECT(std::abs(pool.x - expectedPool[i].x) < 1e-4f);
+            GFX_EXPECT(std::abs(pool.y - expectedPool[i].y) < 1e-4f);
+        }
+
+        // Validation scene geometry & AABBs
+        const MeshData ico = MeshLoader::GenerateIcosphere(4);
+        const VsmSceneData vsmScene = BuildVsmValidationScene(ico);
+        GFX_EXPECT(!vsmScene.vertices.empty());
+        GFX_EXPECT(!vsmScene.indices.empty() && (vsmScene.indices.size() % 3 == 0));
+        GFX_EXPECT(vsmScene.objects.size() >= 10);
+        GFX_EXPECT(vsmScene.heroObjectIndex < vsmScene.objects.size());
+        GFX_EXPECT(vsmScene.floatingCasterObjectIndex < vsmScene.objects.size());
+        GFX_EXPECT(vsmScene.boundsMax.x > vsmScene.boundsMin.x);
+        GFX_EXPECT(vsmScene.boundsMax.y > vsmScene.boundsMin.y);
+        GFX_EXPECT(vsmScene.boundsMax.z > vsmScene.boundsMin.z);
+        for (const VsmObjectGpu& obj : vsmScene.objects) {
+            GFX_EXPECT(obj.indexCount > 0 && (obj.indexCount % 3 == 0));
+            GFX_EXPECT(obj.startIndex + obj.indexCount <= vsmScene.indices.size());
+            GFX_EXPECT(obj.baseVertex >= 0 && static_cast<size_t>(obj.baseVertex) < vsmScene.vertices.size());
+            GFX_EXPECT(obj.aabbMax.x > obj.aabbMin.x);
+            GFX_EXPECT(obj.aabbMax.y > obj.aabbMin.y);
+            GFX_EXPECT(obj.aabbMax.z > obj.aabbMin.z);
+            for (uint32_t k = 0; k < obj.indexCount; ++k) {
+                const uint32_t relIdx = vsmScene.indices[obj.startIndex + k];
+                GFX_EXPECT(static_cast<size_t>(obj.baseVertex) + relIdx < vsmScene.vertices.size());
+            }
+        }
+    }
+
     std::printf("[PASS] Unit tests completed.\n");
 }
 
@@ -607,6 +711,17 @@ void RunShaderTests() {
         { "shadow_csm/shadow_csm_overlay.hlsl", "PSCascadePreview", "ps_6_0" },
         { "shadow_csm/shadow_csm_evsm.hlsl", "CSConvertAndBlurH", "cs_6_0" },
         { "shadow_csm/shadow_csm_evsm.hlsl", "CSBlurV", "cs_6_0" },
+        { "virtual_shadow_map/vsm_prepass.hlsl", "VSMain", "vs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSClearPageTable", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSMarkPages", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSAllocatePages", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSBuildShadowDraws", "cs_6_0" },
+        { "virtual_shadow_map/vsm_shadow_raster.hlsl", "VSClearTile", "vs_6_0" },
+        { "virtual_shadow_map/vsm_shadow_raster.hlsl", "VSShadow", "vs_6_0" },
+        { "virtual_shadow_map/vsm_main.hlsl", "VSMain", "vs_6_0" },
+        { "virtual_shadow_map/vsm_main.hlsl", "PSMain", "ps_6_0" },
+        { "virtual_shadow_map/vsm_overlay.hlsl", "VSMain", "vs_6_0" },
+        { "virtual_shadow_map/vsm_overlay.hlsl", "PSPoolPreview", "ps_6_0" },
     };
 
     for (const auto& target : kTargets) {
@@ -1065,6 +1180,92 @@ void RunD3D12RegressionTests() {
 
         gfx.WaitForGpuIdle();
         csm.OnShutdown(gfx);
+    }
+
+    // Exercise VirtualShadowMapSample: paging, overflow fallback (512 pool), filter modes, viz modes, resize.
+    {
+        VirtualShadowMapSample vsm;
+        GFX_EXPECT(vsm.OnInit(gfx));
+        vsm.OnResize(gfx, 800, 450);
+
+        auto renderVsmFrames = [&](uint32_t count, const std::filesystem::path* shotPath = nullptr) {
+            for (uint32_t i = 0; i < count; ++i) {
+                window.PollEvents();
+                timer.Tick();
+                imgui.BeginFrame();
+                vsm.OnGui(gfx);
+
+                FrameContext frame{};
+                GFX_EXPECT(gfx.BeginFrame(frame));
+                frame.deltaSeconds = timer.DeltaSeconds();
+                frame.elapsedSeconds = timer.ElapsedSeconds();
+                frame.sampleFrameCount = i;
+                vsm.OnUpdate(frame);
+                vsm.OnRender(gfx, frame);
+                imgui.Render(frame.cmdList, frame.backBufferRtv);
+                std::string capErr;
+                const bool take = (shotPath != nullptr && i + 1 == count);
+                GFX_EXPECT(gfx.EndFrame(false, take ? shotPath : nullptr, &capErr));
+            }
+        };
+
+        const std::filesystem::path shadedShot = std::filesystem::path("artifacts") / "test_vsm_shaded.png";
+        vsm.SetFilterMode(VsmFilterMode::Pcf3x3);
+        vsm.SetVizMode(VsmVizMode::Shaded);
+        renderVsmFrames(4, &shadedShot);
+        GFX_EXPECT(vsm.Profiler().Metrics(0).valid);
+        GFX_EXPECT(vsm.Profiler().Metrics(1).valid);
+        GFX_EXPECT(vsm.Profiler().Metrics(2).valid);
+        GFX_EXPECT(vsm.Profiler().Metrics(3).valid);
+        GFX_EXPECT(vsm.LastRequestedPages() > 0u);
+        GFX_EXPECT(vsm.LastAllocatedPages() > 0u);
+        GFX_EXPECT(vsm.LastShadowDrawCount() > 0u);
+        VerifyPngFile(shadedShot, true);
+
+        vsm.SetFilterMode(VsmFilterMode::Hard);
+        renderVsmFrames(3, nullptr);
+        vsm.SetFilterMode(VsmFilterMode::Pcf3x3);
+
+        // Viz modes
+        vsm.SetVizMode(VsmVizMode::ShadowFactorOnly);
+        renderVsmFrames(2, nullptr);
+
+        const std::filesystem::path lvlShot = std::filesystem::path("artifacts") / "test_vsm_clipmap_level.png";
+        vsm.SetVizMode(VsmVizMode::ClipmapLevel);
+        renderVsmFrames(3, &lvlShot);
+        VerifyPngFile(lvlShot, true);
+
+        const std::filesystem::path gridShot = std::filesystem::path("artifacts") / "test_vsm_page_grid.png";
+        vsm.SetVizMode(VsmVizMode::VirtualPageGrid);
+        renderVsmFrames(3, &gridShot);
+        VerifyPngFile(gridShot, true);
+
+        const std::filesystem::path poolShot = std::filesystem::path("artifacts") / "test_vsm_pool_preview.png";
+        vsm.SetVizMode(VsmVizMode::PhysicalPoolPreview);
+        renderVsmFrames(3, &poolShot);
+        VerifyPngFile(poolShot, true);
+
+        // Physical pool resize: 512 (16 pages -> tests overflow path cleanly), 1024, 2048
+        vsm.SetVizMode(VsmVizMode::VirtualPageGrid);
+        GFX_EXPECT(vsm.SetPhysicalPoolResolution(gfx, 512u));
+        GFX_EXPECT(vsm.PhysicalPoolResolution() == 512u);
+        renderVsmFrames(4, nullptr);
+        std::printf("[VSM] Pool 512 (16p): requested=%u, allocated=%u, overflow=%u, draws=%u\n",
+            vsm.LastRequestedPages(), vsm.LastAllocatedPages(), vsm.LastOverflowPages(), vsm.LastShadowDrawCount());
+
+        GFX_EXPECT(vsm.SetPhysicalPoolResolution(gfx, 1024u));
+        GFX_EXPECT(vsm.PhysicalPoolResolution() == 1024u);
+        renderVsmFrames(3, nullptr);
+
+        GFX_EXPECT(vsm.SetPhysicalPoolResolution(gfx, 2048u));
+        GFX_EXPECT(vsm.PhysicalPoolResolution() == 2048u);
+        vsm.SetVizMode(VsmVizMode::Shaded);
+        GFX_EXPECT(gfx.Resize(640, 360));
+        vsm.OnResize(gfx, 640, 360);
+        renderVsmFrames(2, nullptr);
+
+        gfx.WaitForGpuIdle();
+        vsm.OnShutdown(gfx);
     }
 
     imgui.Shutdown();

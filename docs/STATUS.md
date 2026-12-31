@@ -1,36 +1,39 @@
 ﻿# Project Status
 
 ## Current Phase
-- `shadow_csm` Phase 2 完了（`exp/shadow_csm` ブランチ: EVSM4 モーメント変換＋`cs_6_0` 分離ガウスブラー + FP32/FP16 切替 + 3 パス GPU プロファイラ & A/B 比較拡張 + 遠距離地面 Z-fighting 修正）
+- `virtual_shadow_map` Phase 1 完了（`exp/virtual_shadow_map` ブランチ: 完全 GPU-Driven Clipmap VSM オンデマンド仮想ページング基盤、SM 6.0 標準ラスタ + Compute + `ExecuteIndirect` + `SV_ClipDistance[4]`）
 
 ## Implemented Architecture & Key Files
-- Core (`src/core/`):
-  - `Window` (`window.*`), `GfxContext` (`gfx_context.*`), `ImGuiLayer` (`imgui_layer.*`), `ShaderCompiler` (`shader_compiler.*`), `D3D12Diagnostics` (`d3d12_diagnostics.*`), `ScreenCapture` (`screen_capture.*`), `FrameTimer` (`frame_timer.h`), `ISample` (`sample.h`)
-- App (`src/app/`):
-  - `App` (`app.*`), `BootMenu` (`boot_menu.*`), `cli_options.*`, `SampleRegistry` (`sample_registry.*`)
-- Optional Utils (`src/utils/`):
-  - `OrbitFlyCamera` (`camera.*`), `MeshLoader` (`mesh_loader.*`), `GpuPassProfiler` / `GpuAbBenchmark` (`gpu_profiler.*`), `GpuTimer` (`gpu_timer.*`), `BuildGridInstances` (`grid_instances.*`), `shaders/traditional_mesh.hlsl`
-- Samples (`src/samples/`, `register_samples.cpp` で 6 件登録):
-  - `clear_color`, `hello_triangle`, `meshlet`, `meshlet_lod`, `impostor`（既存 5 サンプルは未変更）
-  - `shadow_csm` (`src/samples/shadow_csm/`):
-    - `shadow_csm_math.{h,cpp}`: PSSM CSM、Texel Snapping、Pancaking、検証シーン生成、ヒーロー正規化/接地 + EVSM4 (`ShadowFilterMethod::Evsm4`, `EvsmFormat`, `ShadowPreviewChannel`, `EvsmExponents`, `ClampEvsmExponents`, `ComputeEvsm4Moments`, `EvaluateEvsm4Shadow`)
-    - `shadow_csm_evsm.hlsl` (`cs_6_0`): `CSConvertAndBlurH` / `CSBlurV`（`[numthreads(8,8,1)]`, `blurRadius` 0..8 スライス内クランプ、分離 1D ガウスブラー）
-    - `shadow_csm_common.hlsli` / `shadow_csm_depth.hlsl` / `shadow_csm_main.hlsl` / `shadow_csm_overlay.hlsl`: SM 6.0 標準構成。`main` に EVSM4 1-tap Linear Clamp + Chebyshev + Light Bleed Reduction、`overlay` に `Depth` / `EVSM Positive Moment` / `EVSM Variance` プレビュー切替
-    - `shadow_csm_sample.{h,cpp}`: Ping-Pong `Texture2DArray` (`evsmTempMoments_` / `evsmMoments_`, ArraySize=4, 512/1024/2048, FP32/FP16 動的切替 + VRAM 表示)、`srvHeap_` 5 スロット管理、`GpuPassProfiler` 3 パス分離（Pass 0 `Shadow Depth` / Pass 1 `EVSM Prefilter` / Pass 2 `Main Shading`）、`GpuAbBenchmark` 5 プリセット（`PCSS vs PCF`, `PCF vs Hard`, `EVSM4 vs PCSS`, `EVSM4 vs PCF`, `EVSM4 FP32 vs FP16`）
+- Core (`src/core/`), App (`src/app/`), Optional Utils (`src/utils/`): 既存実装のまま無変更（Thin Core 原則厳守）。
+- Samples (`src/samples/`, `register_samples.cpp` で 7 件登録):
+  - `clear_color`, `hello_triangle`, `meshlet`, `meshlet_lod`, `impostor`, `shadow_csm`（既存 6 サンプルは未変更）
+  - `virtual_shadow_map` (`src/samples/virtual_shadow_map/`):
+    - `vsm_math.{h,cpp}`: `VsmClipmapLevel` / `ComputeVsmClipmaps`（ページ単位スナップ・2倍単調拡大）、`ComputeVsmPageLocalNdc` / `RemapVsmPageLocalToPoolNdc`、`VsmObjectGpu`（128B）、`BuildVsmValidationScene`（100m×100m・柱/アーチ/階段/細い縦柵/中遠景ブロック/動的浮遊キャスター・外部モデル差し替え対応ヒーロー枠）、`UpdateVsmDynamicObjectTransform`
+    - `vsm_common.hlsli`: 仮想 `4096×4096`（`32×32` ページ × `128×128`）、最大 6 Clipmap レベル、ビットパック Page Table、`SelectVsmClipmapLevel`（距離/FoV/解像度ベース + 範囲外昇格）、可視化カラー関数
+    - `vsm_prepass.hlsl` (`vs_6_0`): メインカメラ深度プリパス（`R32_TYPELESS` / DSV `D32_FLOAT` / SRV `R32_FLOAT`）
+    - `vsm_page_manage.hlsl` (`cs_6_0`): `CSClearPageTable` / `CSMarkPages` / `CSAllocatePages` / `CSBuildShadowDraws`（オブジェクト×割当ページ AABB 交差判定、上限クランプ、Clear/Shadow 間接コマンド＆統計生成）
+    - `vsm_shadow_raster.hlsl` (`vs_6_0`): `VSClearTile`（割当済み物理タイルのみ `z=1.0` クリア）、`VSShadow`（`gJobIndex` ルート定数 + `SV_ClipDistance0` 4 辺クリップ + Pancaking `DepthClipEnable=FALSE`）
+    - `vsm_main.hlsl` (`vs_6_0` / `ps_6_0`): Forward ライティング＋Coarse レベルフォールバック付き VSM 評価、`Hard` / `PCF 3x3`（タイル内 0.5 texel クランプ）、`Shaded` / `ShadowFactorOnly` / `ClipmapLevel` / `VirtualPageGrid` 可視化
+    - `vsm_overlay.hlsl` (`vs_6_0` / `ps_6_0`): `PhysicalPoolPreview`（物理プール深度・タイル境界・割当/空き・Overflow 枠表示）
+    - `vsm_sample.{h,cpp}`: 6 パス GPU-Driven 実行、`GpuPassProfiler` 4 パス計測（Prepass / Mark & Alloc CS / Clear & Raster / Main Shading）、Stats Readback、物理プール動的切替（`512/1024/2048/4096`）、外部モデルブラウザ
 - Verification (`scripts/verify.ps1`, `tests/test_main.cpp`):
-  - `gfxbox_tests`: `--suite unit` (EVSM4 指数クランプ・モーメント有限性/$m_2=m_1^2$・Chebyshev 境界・LBR 単調性追加), `--suite shaders` (37 エントリポイント + 異常系), `--suite d3d12` (`ShadowCsmSample` EVSM4 FP32/FP16・Blur 0/4・3 パス計測・Preview 3 チャンネル・解像度切替追加)
+  - `gfxbox_tests`: `--suite unit`（VSM Clipmap 2倍単調性・ページスナップ不変性・4隅 NDC リマップ・シーン/AABB 検証追加）、`--suite shaders`（SM 6.0 11 エントリポイント追加、計 48 エントリ + 異常系）、`--suite d3d12`（`VirtualShadowMapSample` ページング・Hard/PCF3x3・全 VizMode・512/1024/2048 プール切替・リサイズ・D3D12 Error 0 / Live Object 0）
+  - `CMakeLists.txt`: `cli.list_virtual_shadow_map`、`smoke.virtual_shadow_map`（非単色 PNG 検証）追加
 
 ## Design Decisions & Deviations
-- `src/core/`・`src/app/`・`src/utils/`・既存 5 サンプルは一切変更せず、Thin Core 原則と実験ディレクトリ完結を維持。
-- `EvsmFormat::Float16` 時はオーバーフロー防止のため有効指数を最大 `5.54`、`Float32` 時は `42.0` へ自動クランプ（UI にも警告表示）。
-- EVSM Prefilter Pass は `filterMethod_ == Evsm4` または（`ShadowMapPreview` かつ `previewChannel_ != Depth`）の時のみ実行し、Hard/PCF/PCSS 通常描画時は余分な GPU コストをかけない（`lastFrameEvsmRan_` で 0.0 ms 扱い）。
-- `shadowMapArray_` は EVSM Compute SRV と共有するため `PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE` へ遷移。Mipmap/異方性フィルタ最適化はスコープ外。
-- 遠距離での地面クワッド（`y=0.0f`）とベーススラブ上面（`y=-0.002f`）間の Z-fighting を解消するため、`GenerateShadowTestScene()` の地面を単一の閉じた直方体（`[-24,24] x [-0.5,0.0]`、上面 `y=0.0f` のみ `materialFlags=1u`）へ統合（`6fc1db6`）。
+- Phase 1 は毎フレームのオンデマンド割当・クリア・描画に絞り、永続ページキャッシュ（Toroidal Shift 再利用）や部分 Dirty 無効化は Phase 2 へ分離。
+- 物理プール（`R32_TYPELESS`）は作成・リサイズ時に一度全クリアし、未割当タイルが `PhysicalPoolPreview` で不定値にならないよう保護。
+- `ShadowFactorOnly` / `ClipmapLevel` / `VirtualPageGrid` で Overflow 時はマゼンタ表示および Coarse レベルへの自動フォールバックを実施。
+- 目視確認で見つかった地面/球面のシャドウアクネ（モアレ）を解消するため、`vsm_main.hlsl` の深度バイアス係数を `texelWorld / orthoDepth` ベースに調整（`constantBias=0.003`, `slopeScaledBias=0.008`）し、`OnGui` に `ImGuiCond_FirstUseEver` で初期配置を追加。
+- `vsm_sample.cpp` の未使用引数 `gfx` 警告（C4100）を解消しビルド警告 0 を達成。
 
 ## Measurements & Next TODO
 - Verification (2026-12-31, Debug / `vs2026-x64`):
-  - `pwsh -File .\scripts\verify.ps1`: ビルド警告 0 / エラー 0、CTest `19/19 passed` (`100%`, 10.47 sec)
-  - `gfxbox.exe --sample shadow_csm --frames 5 --strict-d3d12 --warp --no-ui`: 終了コード 0（D3D12 Error / Live Object なし）
-  - スクリーンショット目視確認済み: `build/vs2026-x64/artifacts/test_shadow_csm_evsm_fp32.png`, `test_shadow_csm_evsm_fp16.png`, `test_shadow_csm_preview_evsm_pos.png`, `test_shadow_csm_preview_evsm_var.png`（FP16 分散プレビューでは仮数精度に由来する微細な水平バンドが確認でき、FP32/FP16 トレードオフを可視化）
+  - `pwsh -File .\scripts\verify.ps1`: ビルド警告 0 / エラー 0、CTest `21/21 passed` (`100%`, 14.30 sec)
+  - `gfxbox.exe --sample virtual_shadow_map --frames 5 --strict-d3d12 --warp --no-ui`: 終了コード 0
+  - スクリーンショット目視確認済み: `build/vs2026-x64/artifacts/test_virtual_shadow_map.png`（バイアス調整後、ヒーロー球・地面・柱・アーチ・階段・細い縦柵・遠景タワーともアクネ/Z-fighting なしで良好）
 - 既知の制約・前提: 外部 3D モデルは `assets/external/` へローカル配置（`.gitignore` 除外・非コミット）。
-- Next TODO: `exp/shadow_csm` ブランチのマージ検討、または次実験（EVSM mipmap/SAT 最適化、もしくは別レンダリング技法の検証）の設計。
+- Next TODO (Phase 2):
+  - 永続物理ページキャッシュ（Toroidal Wrapping によるカメラ移動時の既存ページ再利用）
+  - 動的キャスターおよびライト変更時の部分 Dirty 無効化
+  - `Cached vs Uncached` A/B ベンチマーク統合と `exp/virtual_shadow_map` ブランチのマージ検討

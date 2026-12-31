@@ -60,6 +60,10 @@ add_library(gfxbox_core STATIC
     src/samples/shadow_csm/shadow_csm_math.cpp
     src/samples/shadow_csm/shadow_csm_sample.h
     src/samples/shadow_csm/shadow_csm_sample.cpp
+    src/samples/virtual_shadow_map/vsm_math.h
+    src/samples/virtual_shadow_map/vsm_math.cpp
+    src/samples/virtual_shadow_map/vsm_sample.h
+    src/samples/virtual_shadow_map/vsm_sample.cpp
 )
 
 # Opt-in utilities for experiments that choose to use them (kept separate from thin core).
@@ -386,6 +390,77 @@ gfxbox_register_shader(
     PROFILE "cs_6_0"
 )
 
+gfxbox_stage_shader_file(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_common.hlsli"
+    DEST_REL "virtual_shadow_map/vsm_common.hlsli"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_prepass.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_prepass.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSClearPageTable"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSMarkPages"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSAllocatePages"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSBuildShadowDraws"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_shadow_raster.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_shadow_raster.hlsl"
+    ENTRY "VSClearTile"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_shadow_raster.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_shadow_raster.hlsl"
+    ENTRY "VSShadow"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_main.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_main.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_main.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_main.hlsl"
+    ENTRY "PSMain"
+    PROFILE "ps_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_overlay.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_overlay.hlsl"
+    ENTRY "VSMain"
+    PROFILE "vs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_overlay.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_overlay.hlsl"
+    ENTRY "PSPoolPreview"
+    PROFILE "ps_6_0"
+)
+
 add_executable(gfxbox WIN32
     src/main.cpp
 )
@@ -438,6 +513,9 @@ set_tests_properties(cli.list_impostor PROPERTIES PASS_REGULAR_EXPRESSION "impos
 add_test(NAME cli.list_shadow_csm COMMAND gfxbox --list)
 set_tests_properties(cli.list_shadow_csm PROPERTIES PASS_REGULAR_EXPRESSION "shadow_csm")
 
+add_test(NAME cli.list_virtual_shadow_map COMMAND gfxbox --list)
+set_tests_properties(cli.list_virtual_shadow_map PROPERTIES PASS_REGULAR_EXPRESSION "virtual_shadow_map")
+
 add_test(NAME cli.invalid_sample COMMAND gfxbox --sample does_not_exist)
 set_tests_properties(cli.invalid_sample PROPERTIES WILL_FAIL TRUE)
 
@@ -474,3 +552,4 @@ gfxbox_add_sample_smoke_test(ID meshlet EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID meshlet_lod EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID impostor EXPECT_NON_UNIFORM ON)
 gfxbox_add_sample_smoke_test(ID shadow_csm EXPECT_NON_UNIFORM ON)
+gfxbox_add_sample_smoke_test(ID virtual_shadow_map EXPECT_NON_UNIFORM ON)
