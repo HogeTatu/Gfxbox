@@ -503,6 +503,55 @@ void RunUnitTests() {
         GFX_EXPECT(hero.indices.size() == ico.indices.size());
         GFX_EXPECT(std::abs(hero.boundsMin.y) < 1e-3f);
         GFX_EXPECT(hero.boundsMax.y > 2.0f && hero.boundsMax.y <= 2.61f);
+
+        // EVSM4 exponent clamping (FP32 max 42.0, FP16 max 5.54, min 1.0)
+        const EvsmExponents fp32High = ClampEvsmExponents(60.0f, 50.0f, EvsmFormat::Float32);
+        GFX_EXPECT(std::abs(fp32High.positive - 42.0f) < 1e-5f);
+        GFX_EXPECT(std::abs(fp32High.negative - 42.0f) < 1e-5f);
+        const EvsmExponents fp32Low = ClampEvsmExponents(0.1f, -3.0f, EvsmFormat::Float32);
+        GFX_EXPECT(std::abs(fp32Low.positive - 1.0f) < 1e-5f);
+        GFX_EXPECT(std::abs(fp32Low.negative - 1.0f) < 1e-5f);
+        const EvsmExponents fp16High = ClampEvsmExponents(40.0f, 10.0f, EvsmFormat::Float16);
+        GFX_EXPECT(std::abs(fp16High.positive - 5.54f) < 1e-4f);
+        GFX_EXPECT(std::abs(fp16High.negative - 5.54f) < 1e-4f);
+        const EvsmExponents fp16Mid = ClampEvsmExponents(4.0f, 2.5f, EvsmFormat::Float16);
+        GFX_EXPECT(std::abs(fp16Mid.positive - 4.0f) < 1e-5f);
+        GFX_EXPECT(std::abs(fp16Mid.negative - 2.5f) < 1e-5f);
+
+        // EVSM4 moment validity: finite, non-NaN/Inf, m2 == m1^2
+        const float kDepthSamples[] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
+        for (float d : kDepthSamples) {
+            const DirectX::XMFLOAT4 m32 = ComputeEvsm4Moments(d, { 40.0f, 5.0f });
+            GFX_EXPECT(std::isfinite(m32.x) && std::isfinite(m32.y) && std::isfinite(m32.z) && std::isfinite(m32.w));
+            GFX_EXPECT(std::abs(m32.y - m32.x * m32.x) <= std::max(1e-4f, m32.y * 1e-5f));
+            GFX_EXPECT(std::abs(m32.w - m32.z * m32.z) <= std::max(1e-4f, m32.w * 1e-5f));
+
+            const DirectX::XMFLOAT4 m16 = ComputeEvsm4Moments(d, fp16High);
+            GFX_EXPECT(std::isfinite(m16.x) && std::isfinite(m16.y) && std::isfinite(m16.z) && std::isfinite(m16.w));
+            GFX_EXPECT(m16.y < 65504.0f && m16.w < 65504.0f);
+        }
+
+        // EVSM4 Chebyshev evaluation: unoccluded == 1, occluded < 0.5, light bleed reduction monotonicity
+        const EvsmExponents evsmExp{ 40.0f, 5.0f };
+        const DirectX::XMFLOAT4 occMoments = ComputeEvsm4Moments(0.3f, evsmExp);
+        GFX_EXPECT(std::abs(EvaluateEvsm4Shadow(occMoments, 0.25f, evsmExp, 0.0001f, 0.2f) - 1.0f) < 1e-4f);
+        GFX_EXPECT(std::abs(EvaluateEvsm4Shadow(occMoments, 0.30f, evsmExp, 0.0001f, 0.2f) - 1.0f) < 1e-4f);
+        const float occludedShadow = EvaluateEvsm4Shadow(occMoments, 0.65f, evsmExp, 0.0001f, 0.2f);
+        GFX_EXPECT(occludedShadow >= 0.0f && occludedShadow < 0.5f);
+
+        // Blended occluder + lit moment to produce an intermediate Chebyshev probability for LBR monotonicity
+        const DirectX::XMFLOAT4 litMoments = ComputeEvsm4Moments(0.8f, evsmExp);
+        const DirectX::XMFLOAT4 mixedMoments{
+            0.5f * (occMoments.x + litMoments.x),
+            0.5f * (occMoments.y + litMoments.y),
+            0.5f * (occMoments.z + litMoments.z),
+            0.5f * (occMoments.w + litMoments.w),
+        };
+        const float lbr0 = EvaluateEvsm4Shadow(mixedMoments, 0.70f, evsmExp, 0.0001f, 0.0f);
+        const float lbr2 = EvaluateEvsm4Shadow(mixedMoments, 0.70f, evsmExp, 0.0001f, 0.2f);
+        const float lbr5 = EvaluateEvsm4Shadow(mixedMoments, 0.70f, evsmExp, 0.0001f, 0.5f);
+        GFX_EXPECT(lbr0 >= lbr2 - 1e-5f);
+        GFX_EXPECT(lbr2 >= lbr5 - 1e-5f);
     }
 
     std::printf("[PASS] Unit tests completed.\n");
@@ -556,6 +605,8 @@ void RunShaderTests() {
         { "shadow_csm/shadow_csm_main.hlsl", "PSMain", "ps_6_0" },
         { "shadow_csm/shadow_csm_overlay.hlsl", "VSMain", "vs_6_0" },
         { "shadow_csm/shadow_csm_overlay.hlsl", "PSCascadePreview", "ps_6_0" },
+        { "shadow_csm/shadow_csm_evsm.hlsl", "CSConvertAndBlurH", "cs_6_0" },
+        { "shadow_csm/shadow_csm_evsm.hlsl", "CSBlurV", "cs_6_0" },
     };
 
     for (const auto& target : kTargets) {
@@ -938,9 +989,9 @@ void RunD3D12RegressionTests() {
         csm.SetVizMode(ShadowVizMode::Shaded);
         renderCsmFrames(4, &pcssShot);
         GFX_EXPECT(csm.Profiler().Metrics(0).valid);
-        GFX_EXPECT(csm.Profiler().Metrics(1).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(2).valid);
         GFX_EXPECT(csm.Profiler().Metrics(0).iaPrimitives > 0);
-        GFX_EXPECT(csm.Profiler().Metrics(1).iaPrimitives > 0);
+        GFX_EXPECT(csm.Profiler().Metrics(2).iaPrimitives > 0);
         VerifyPngFile(pcssShot, true);
 
         csm.SetFilterMethod(ShadowFilterMethod::Pcf);
@@ -948,13 +999,55 @@ void RunD3D12RegressionTests() {
         csm.SetFilterMethod(ShadowFilterMethod::Hard);
         renderCsmFrames(3, nullptr);
 
+        // EVSM4 FP32 (blur radius 0 and 4)
+        const std::filesystem::path evsmFp32Shot = std::filesystem::path("artifacts") / "test_shadow_csm_evsm_fp32.png";
+        csm.SetFilterMethod(ShadowFilterMethod::Evsm4);
+        GFX_EXPECT(csm.SetEvsmFormat(gfx, EvsmFormat::Float32));
+        GFX_EXPECT(csm.CurrentEvsmFormat() == EvsmFormat::Float32);
+        csm.SetEvsmBlurRadius(0);
+        GFX_EXPECT(csm.EvsmBlurRadius() == 0);
+        renderCsmFrames(3, nullptr);
+        GFX_EXPECT(csm.Profiler().Metrics(1).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(1).csInvocations > 0);
+
+        csm.SetEvsmBlurRadius(4);
+        GFX_EXPECT(csm.EvsmBlurRadius() == 4);
+        renderCsmFrames(3, &evsmFp32Shot);
+        GFX_EXPECT(csm.Profiler().Metrics(0).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(1).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(2).valid);
+        VerifyPngFile(evsmFp32Shot, true);
+
+        // EVSM4 FP16
+        const std::filesystem::path evsmFp16Shot = std::filesystem::path("artifacts") / "test_shadow_csm_evsm_fp16.png";
+        GFX_EXPECT(csm.SetEvsmFormat(gfx, EvsmFormat::Float16));
+        GFX_EXPECT(csm.CurrentEvsmFormat() == EvsmFormat::Float16);
+        renderCsmFrames(3, &evsmFp16Shot);
+        GFX_EXPECT(csm.Profiler().Metrics(1).valid);
+        GFX_EXPECT(csm.Profiler().Metrics(1).csInvocations > 0);
+        VerifyPngFile(evsmFp16Shot, true);
+
+        // Preview channels: Depth, EVSM Positive Moment, EVSM Variance
         const std::filesystem::path previewShot = std::filesystem::path("artifacts") / "test_shadow_csm_preview.png";
         csm.SetVizMode(ShadowVizMode::ShadowMapPreview);
+        csm.SetPreviewChannel(ShadowPreviewChannel::Depth);
         renderCsmFrames(3, &previewShot);
         VerifyPngFile(previewShot, true);
 
+        const std::filesystem::path previewPosShot = std::filesystem::path("artifacts") / "test_shadow_csm_preview_evsm_pos.png";
+        csm.SetPreviewChannel(ShadowPreviewChannel::EvsmPositiveMoment);
+        renderCsmFrames(3, &previewPosShot);
+        VerifyPngFile(previewPosShot, true);
+
+        const std::filesystem::path previewVarShot = std::filesystem::path("artifacts") / "test_shadow_csm_preview_evsm_var.png";
+        csm.SetPreviewChannel(ShadowPreviewChannel::EvsmVariance);
+        renderCsmFrames(3, &previewVarShot);
+        VerifyPngFile(previewVarShot, true);
+
+        // Resolution rebuilds while in EVSM4 + resize
+        csm.SetPreviewChannel(ShadowPreviewChannel::Depth);
         csm.SetVizMode(ShadowVizMode::Shaded);
-        csm.SetFilterMethod(ShadowFilterMethod::Pcss);
+        csm.SetFilterMethod(ShadowFilterMethod::Evsm4);
         GFX_EXPECT(csm.SetShadowMapResolution(gfx, 512));
         GFX_EXPECT(csm.ShadowMapResolution() == 512u);
         renderCsmFrames(2, nullptr);
@@ -966,6 +1059,8 @@ void RunD3D12RegressionTests() {
         GFX_EXPECT(gfx.Resize(640, 360));
         csm.OnResize(gfx, 640, 360);
         GFX_EXPECT(csm.SetShadowMapResolution(gfx, 1024));
+        GFX_EXPECT(csm.SetEvsmFormat(gfx, EvsmFormat::Float32));
+        csm.SetFilterMethod(ShadowFilterMethod::Pcss);
         renderCsmFrames(2, nullptr);
 
         gfx.WaitForGpuIdle();

@@ -373,6 +373,18 @@ gfxbox_register_shader(
     ENTRY "PSCascadePreview"
     PROFILE "ps_6_0"
 )
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_evsm.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_evsm.hlsl"
+    ENTRY "CSConvertAndBlurH"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/shadow_csm/shadow_csm_evsm.hlsl"
+    DEST_REL "shadow_csm/shadow_csm_evsm.hlsl"
+    ENTRY "CSBlurV"
+    PROFILE "cs_6_0"
+)
 
 add_executable(gfxbox WIN32
     src/main.cpp

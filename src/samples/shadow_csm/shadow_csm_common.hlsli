@@ -6,6 +6,11 @@ static const uint MAX_CASCADES = 4u;
 static const uint FILTER_HARD = 0u;
 static const uint FILTER_PCF = 1u;
 static const uint FILTER_PCSS = 2u;
+static const uint FILTER_EVSM4 = 3u;
+
+static const uint PREVIEW_CHANNEL_DEPTH = 0u;
+static const uint PREVIEW_CHANNEL_EVSM_POS = 1u;
+static const uint PREVIEW_CHANNEL_EVSM_VAR = 2u;
 
 static const uint VIZ_SHADED = 0u;
 static const uint VIZ_SHADOW_FACTOR = 1u;
@@ -45,6 +50,27 @@ struct ShadowCsmSceneCB {
     float pcssMinPenumbra;
     uint pcssBlockerSamples;
     uint pcssFilterSamples;
+
+    float evsmPosExponent;
+    float evsmNegExponent;
+    float evsmMinVariance;
+    float evsmLightBleedReduction;
+
+    uint evsmBlurRadius;
+    uint previewChannel;
+    uint evsmFormat;
+    uint evsmPad0;
+};
+
+struct EvsmBlurConstants {
+    uint resolution;
+    uint cascadeCount;
+    int blurRadius;
+    float posExponent;
+    float negExponent;
+    float pad0;
+    float pad1;
+    float pad2;
 };
 
 struct ObjectDrawConstants {
@@ -117,6 +143,54 @@ float3 PenumbraHeatmapColor(float t) {
     if (t < 0.33f) return lerp(c0, c1, t / 0.33f);
     if (t < 0.66f) return lerp(c1, c2, (t - 0.33f) / 0.33f);
     return lerp(c2, c3, (t - 0.66f) / 0.34f);
+}
+
+float4 ComputeEvsm4Moments(float depth, float posExp, float negExp) {
+    float w = 2.0f * saturate(depth) - 1.0f;
+    float pos = exp(posExp * w);
+    float neg = -exp(-negExp * w);
+    return float4(pos, pos * pos, neg, neg * neg);
+}
+
+float ReduceLightBleeding(float pMax, float amount) {
+    return saturate((pMax - amount) / max(1e-5f, 1.0f - amount));
+}
+
+float ChebyshevUpperBound(float2 moments, float t, float minVariance) {
+    if (t <= moments.x) {
+        return 1.0f;
+    }
+    float variance = max(moments.y - moments.x * moments.x, minVariance);
+    float d = t - moments.x;
+    return variance / (variance + d * d);
+}
+
+float EvaluateEvsm4Shadow(
+    float4 moments,
+    float receiverDepth,
+    float posExp,
+    float negExp,
+    float minVariance,
+    float lightBleedReduction) {
+    float w = 2.0f * saturate(receiverDepth) - 1.0f;
+    float pos = exp(posExp * w);
+    float neg = -exp(-negExp * w);
+
+    float safeMinVar = max(minVariance, 0.0f);
+    float depthScalePos = safeMinVar * 0.01f * posExp * pos;
+    float varFloorPos = depthScalePos * depthScalePos;
+
+    float depthScaleNeg = safeMinVar * 0.01f * negExp * (-neg);
+    float varFloorNeg = depthScaleNeg * depthScaleNeg;
+
+    float pPos = ReduceLightBleeding(
+        ChebyshevUpperBound(moments.xy, pos, varFloorPos),
+        lightBleedReduction);
+    float pNeg = ReduceLightBleeding(
+        ChebyshevUpperBound(moments.zw, neg, varFloorNeg),
+        lightBleedReduction);
+
+    return min(pPos, pNeg);
 }
 
 #endif // SHADOW_CSM_COMMON_HLSLI

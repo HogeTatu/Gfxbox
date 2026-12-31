@@ -2,6 +2,7 @@
 
 ConstantBuffer<ShadowCsmSceneCB> gScene : register(b0);
 Texture2DArray<float> gShadowMap : register(t0);
+Texture2DArray<float4> gEvsmMomentsArray : register(t1);
 SamplerState gPointClamp : register(s1);
 
 struct VSOutput {
@@ -40,9 +41,25 @@ float4 PSCascadePreview(VSOutput input) : SV_TARGET {
     float2 sampleUv = (localUv - 0.02f) / 0.96f;
     bool active = cascadeIdx < gScene.cascadeCount;
 
-    float d = gShadowMap.SampleLevel(gPointClamp, float3(sampleUv, float(cascadeIdx)), 0.0f);
-    float vis = (d < 0.9999f) ? saturate(pow(1.0f - d, 0.75f)) : 0.05f;
-    float3 col = active ? float3(vis, vis, vis) : float3(vis * 0.25f, vis * 0.25f, vis * 0.28f);
+    float3 col = float3(0.0f, 0.0f, 0.0f);
+    if (gScene.previewChannel == PREVIEW_CHANNEL_EVSM_POS) {
+        float4 m = gEvsmMomentsArray.SampleLevel(gPointClamp, float3(sampleUv, float(cascadeIdx)), 0.0f);
+        float w = log(max(m.x, 1e-6f)) / max(gScene.evsmPosExponent, 1e-3f);
+        float d = saturate(0.5f * w + 0.5f);
+        float vis = (d < 0.9999f) ? saturate(pow(1.0f - d, 0.75f)) : 0.05f;
+        col = active ? float3(vis, vis, vis) : float3(vis * 0.25f, vis * 0.25f, vis * 0.28f);
+    } else if (gScene.previewChannel == PREVIEW_CHANNEL_EVSM_VAR) {
+        float4 m = gEvsmMomentsArray.SampleLevel(gPointClamp, float3(sampleUv, float(cascadeIdx)), 0.0f);
+        float invMean = 1.0f / max(abs(m.x), 1e-6f);
+        float relVar = max(0.0f, (m.y * invMean) * invMean - 1.0f);
+        float heat = saturate(sqrt(relVar) * 1.5f);
+        float3 heatCol = PenumbraHeatmapColor(heat);
+        col = active ? heatCol : heatCol * 0.28f;
+    } else {
+        float d = gShadowMap.SampleLevel(gPointClamp, float3(sampleUv, float(cascadeIdx)), 0.0f);
+        float vis = (d < 0.9999f) ? saturate(pow(1.0f - d, 0.75f)) : 0.05f;
+        col = active ? float3(vis, vis, vis) : float3(vis * 0.25f, vis * 0.25f, vis * 0.28f);
+    }
 
     // Cascade-colored tile frame border
     bool onBorder = sampleUv.x < 0.015f || sampleUv.x > 0.985f || sampleUv.y < 0.015f || sampleUv.y > 0.985f;

@@ -16,7 +16,35 @@ enum class ShadowFilterMethod : uint32_t {
     Hard = 0,
     Pcf = 1,
     Pcss = 2,
+    Evsm4 = 3,
 };
+
+enum class EvsmFormat : uint32_t {
+    Float32 = 0, // DXGI_FORMAT_R32G32B32A32_FLOAT
+    Float16 = 1, // DXGI_FORMAT_R16G16B16A16_FLOAT
+};
+
+enum class ShadowPreviewChannel : uint32_t {
+    Depth = 0,
+    EvsmPositiveMoment = 1,
+    EvsmVariance = 2,
+};
+
+struct EvsmExponents {
+    float positive = 40.0f;
+    float negative = 5.0f;
+};
+
+// Clamps exponents to [1.0, 42.0] for FP32 and [1.0, 5.54] for FP16 to prevent overflow.
+EvsmExponents ClampEvsmExponents(float positive, float negative, EvsmFormat format);
+DirectX::XMFLOAT4 ComputeEvsm4Moments(float depth, EvsmExponents exponents);
+float EvaluateEvsm4Shadow(
+    const DirectX::XMFLOAT4& moments,
+    float receiverDepth,
+    EvsmExponents exponents,
+    float minVariance,
+    float lightBleedReduction
+);
 
 enum class ShadowVizMode : uint32_t {
     Shaded = 0,

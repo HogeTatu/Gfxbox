@@ -3,9 +3,11 @@
 ConstantBuffer<ShadowCsmSceneCB> gScene : register(b0);
 ConstantBuffer<ObjectDrawConstants> gDraw : register(b1);
 Texture2DArray<float> gShadowMap : register(t0);
+Texture2DArray<float4> gEvsmMomentsArray : register(t1);
 
 SamplerComparisonState gShadowCmpSampler : register(s0);
 SamplerState gPointClamp : register(s1);
+SamplerState gLinearClamp : register(s2);
 
 struct VSInput {
     float3 position : POSITION;
@@ -140,6 +142,17 @@ float SampleCascadeShadow(
         float radiusUv = gScene.pcfFilterRadius / float(max(gScene.shadowMapResolution, 1u));
         outPenumbraNorm = saturate(radiusUv / 0.025f);
         return EvaluateShadowPcf(cascadeIdx, uv, compareDepth, radiusUv, gScene.pcfSampleCount, rotAngle);
+    }
+    if (gScene.filterMethod == FILTER_EVSM4) {
+        float4 moments = gEvsmMomentsArray.SampleLevel(gLinearClamp, float3(uv, float(cascadeIdx)), 0.0f);
+        outPenumbraNorm = saturate(float(gScene.evsmBlurRadius) / 8.0f);
+        return EvaluateEvsm4Shadow(
+            moments,
+            compareDepth,
+            gScene.evsmPosExponent,
+            gScene.evsmNegExponent,
+            gScene.evsmMinVariance,
+            gScene.evsmLightBleedReduction);
     }
     return EvaluateShadowPcss(cascadeIdx, uv, compareDepth, orthoWidth, rotAngle, outPenumbraNorm);
 }

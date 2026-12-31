@@ -444,4 +444,63 @@ ShadowSceneMesh BuildHeroMeshFromMeshData(
     return out;
 }
 
+EvsmExponents ClampEvsmExponents(float positive, float negative, EvsmFormat format) {
+    const float maxExp = (format == EvsmFormat::Float16) ? 5.54f : 42.0f;
+    return {
+        std::clamp(positive, 1.0f, maxExp),
+        std::clamp(negative, 1.0f, maxExp),
+    };
+}
+
+XMFLOAT4 ComputeEvsm4Moments(float depth, EvsmExponents exponents) {
+    const float w = 2.0f * std::clamp(depth, 0.0f, 1.0f) - 1.0f;
+    const float pos = std::exp(exponents.positive * w);
+    const float neg = -std::exp(-exponents.negative * w);
+    return { pos, pos * pos, neg, neg * neg };
+}
+
+namespace {
+
+float ChebyshevUpperBoundCpu(float mean, float meanSq, float t, float varFloor) {
+    if (t <= mean) {
+        return 1.0f;
+    }
+    const float variance = std::max(meanSq - mean * mean, varFloor);
+    const float d = t - mean;
+    return variance / (variance + d * d);
+}
+
+float ReduceLightBleedingCpu(float p, float bleed) {
+    return std::clamp((p - bleed) / std::max(1e-5f, 1.0f - bleed), 0.0f, 1.0f);
+}
+
+} // namespace
+
+float EvaluateEvsm4Shadow(
+    const XMFLOAT4& moments,
+    float receiverDepth,
+    EvsmExponents exponents,
+    float minVariance,
+    float lightBleedReduction) {
+    const float w = 2.0f * std::clamp(receiverDepth, 0.0f, 1.0f) - 1.0f;
+    const float pos = std::exp(exponents.positive * w);
+    const float neg = -std::exp(-exponents.negative * w);
+
+    const float safeMinVar = std::max(minVariance, 0.0f);
+    const float depthScalePos = safeMinVar * 0.01f * exponents.positive * pos;
+    const float varFloorPos = depthScalePos * depthScalePos;
+
+    const float depthScaleNeg = safeMinVar * 0.01f * exponents.negative * (-neg);
+    const float varFloorNeg = depthScaleNeg * depthScaleNeg;
+
+    const float pPos = ReduceLightBleedingCpu(
+        ChebyshevUpperBoundCpu(moments.x, moments.y, pos, varFloorPos),
+        lightBleedReduction);
+    const float pNeg = ReduceLightBleedingCpu(
+        ChebyshevUpperBoundCpu(moments.z, moments.w, neg, varFloorNeg),
+        lightBleedReduction);
+
+    return std::min(pPos, pNeg);
+}
+
 } // namespace gfxbox
