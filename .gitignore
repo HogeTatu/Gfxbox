@@ -57,6 +57,9 @@ compile_commands.json
 *.bak
 *.swp
 
+# VS Code
+Gfxbox.code-workspace
+
 # vcpkg
 vcpkg_installed/
 
