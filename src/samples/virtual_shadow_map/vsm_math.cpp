@@ -81,20 +81,25 @@ struct ObjectBuilder {
         AddQuad({ x1, y0, z0 }, { x0, y0, z0 }, { x0, y1, z0 }, { x1, y1, z0 }, { 0, 0, -1 }, vertColor, 0u);
     }
 
-    uint32_t Commit(FXMMATRIX world = XMMatrixIdentity()) {
+    uint32_t Commit(FXMMATRIX world = XMMatrixIdentity(), float dynamicIndex = 0.0f) {
         VsmObjectGpu obj{};
         XMStoreFloat4x4(&obj.world, world);
         obj.aabbMin = { localMin.x, localMin.y, localMin.z, isDynamic };
-        obj.aabbMax = { localMax.x, localMax.y, localMax.z, 0.0f };
+        obj.aabbMax = { localMax.x, localMax.y, localMax.z, 1.0f };
+        obj.prevAabbMin = { localMin.x, localMin.y, localMin.z, dynamicIndex };
+        obj.prevAabbMax = { localMax.x, localMax.y, localMax.z, 0.0f };
         obj.color = { color.x, color.y, color.z, checkerFlag };
         obj.startIndex = startIndex;
         obj.indexCount = static_cast<uint32_t>(scene.indices.size()) - startIndex;
         obj.baseVertex = baseVertex;
         obj.pad0 = 0u;
 
-        // Recompute world-space AABB if transform isn't identity
+        // Recompute world-space AABB if transform isn't identity, then sync prevAabb = currAabb
         UpdateVsmDynamicObjectTransform(obj, localMin, localMax, world);
         obj.aabbMin.w = isDynamic;
+        obj.aabbMax.w = 1.0f;
+        obj.prevAabbMin = { obj.aabbMin.x, obj.aabbMin.y, obj.aabbMin.z, dynamicIndex };
+        obj.prevAabbMax = { obj.aabbMax.x, obj.aabbMax.y, obj.aabbMax.z, 0.0f };
 
         const uint32_t idx = static_cast<uint32_t>(scene.objects.size());
         scene.objects.push_back(obj);
@@ -192,6 +197,24 @@ uint32_t AddHeroObject(VsmSceneData& scene, const MeshData& heroMesh, float targ
 }
 
 } // namespace
+
+bool IsVsmPageInvalidatedByScroll(
+    int32_t prevOriginX,
+    int32_t prevOriginY,
+    int32_t currOriginX,
+    int32_t currOriginY,
+    uint32_t wrappedX,
+    uint32_t wrappedY) {
+    constexpr uint32_t kMask = kVsmVirtualPagesPerAxis - 1u;
+    const uint32_t prevLocalX = (wrappedX - VsmWrapPageCoord(prevOriginX)) & kMask;
+    const uint32_t prevLocalY = (wrappedY - VsmWrapPageCoord(prevOriginY)) & kMask;
+    const int64_t prevWorldX = static_cast<int64_t>(prevOriginX) + static_cast<int64_t>(prevLocalX);
+    const int64_t prevWorldY = static_cast<int64_t>(prevOriginY) + static_cast<int64_t>(prevLocalY);
+    return prevWorldX < static_cast<int64_t>(currOriginX) ||
+           prevWorldX >= static_cast<int64_t>(currOriginX) + static_cast<int64_t>(kVsmVirtualPagesPerAxis) ||
+           prevWorldY < static_cast<int64_t>(currOriginY) ||
+           prevWorldY >= static_cast<int64_t>(currOriginY) + static_cast<int64_t>(kVsmVirtualPagesPerAxis);
+}
 
 std::array<VsmClipmapLevel, kVsmMaxClipmapLevels> ComputeVsmClipmaps(const VsmClipmapParams& params) {
     std::array<VsmClipmapLevel, kVsmMaxClipmapLevels> levels{};
@@ -297,6 +320,16 @@ void UpdateVsmDynamicObjectTransform(
     const XMFLOAT3& localMin,
     const XMFLOAT3& localMax,
     FXMMATRIX world) {
+    const float prevMinX = obj.aabbMin.x;
+    const float prevMinY = obj.aabbMin.y;
+    const float prevMinZ = obj.aabbMin.z;
+    const float prevMaxX = obj.aabbMax.x;
+    const float prevMaxY = obj.aabbMax.y;
+    const float prevMaxZ = obj.aabbMax.z;
+
+    obj.prevAabbMin = { prevMinX, prevMinY, prevMinZ, obj.prevAabbMin.w };
+    obj.prevAabbMax = { prevMaxX, prevMaxY, prevMaxZ, 0.0f };
+
     XMStoreFloat4x4(&obj.world, world);
 
     const float inf = std::numeric_limits<float>::max();
@@ -313,8 +346,41 @@ void UpdateVsmDynamicObjectTransform(
         ExpandBounds(wMin, wMax, wc);
     }
 
+    constexpr float kMoveEps = 1e-5f;
+    const bool moved =
+        std::abs(wMin.x - prevMinX) > kMoveEps ||
+        std::abs(wMin.y - prevMinY) > kMoveEps ||
+        std::abs(wMin.z - prevMinZ) > kMoveEps ||
+        std::abs(wMax.x - prevMaxX) > kMoveEps ||
+        std::abs(wMax.y - prevMaxY) > kMoveEps ||
+        std::abs(wMax.z - prevMaxZ) > kMoveEps;
+
     obj.aabbMin = { wMin.x, wMin.y, wMin.z, obj.aabbMin.w };
-    obj.aabbMax = { wMax.x, wMax.y, wMax.z, 0.0f };
+    obj.aabbMax = { wMax.x, wMax.y, wMax.z, obj.aabbMax.w };
+    obj.prevAabbMax.w = moved ? 1.0f : 0.0f;
+}
+
+void UpdateVsmDynamicCasters(VsmSceneData& scene, float animationTime, uint32_t activeCount) {
+    const uint32_t count = std::min<uint32_t>(scene.dynamicCasterCount, kVsmMaxDynamicCasters);
+    for (uint32_t i = 0; i < count; ++i) {
+        const VsmDynamicCasterInfo& info = scene.dynamicCasters[i];
+        if (info.objectIndex >= scene.objects.size()) {
+            continue;
+        }
+        VsmObjectGpu& obj = scene.objects[info.objectIndex];
+        const bool active = (i < activeCount);
+        obj.aabbMax.w = active ? 1.0f : 0.0f;
+        if (active) {
+            const float angle = animationTime * info.angularSpeed + info.phaseOffset;
+            const float cx = info.centerX + std::cos(angle) * info.orbitRadius;
+            const float cz = info.centerZ + std::sin(angle) * info.orbitRadius;
+            const float cy = info.baseHeight + std::sin(animationTime * info.bobSpeed + info.phaseOffset) * info.bobAmplitude;
+            const XMMATRIX world = XMMatrixRotationY(angle * 1.5f) * XMMatrixTranslation(cx, cy, cz);
+            UpdateVsmDynamicObjectTransform(obj, info.localMin, info.localMax, world);
+        } else {
+            obj.prevAabbMax.w = 0.0f;
+        }
+    }
 }
 
 VsmSceneData BuildVsmValidationScene(const MeshData& heroMesh) {
@@ -338,15 +404,64 @@ VsmSceneData BuildVsmValidationScene(const MeshData& heroMesh) {
     AddBoxObject(scene, { -2.2f, -0.02f, -2.2f }, { 2.2f, 0.25f, 2.2f }, plinthCol);
     scene.heroObjectIndex = AddHeroObject(scene, heroMesh, 3.0f, { 0.0f, 0.25f, 0.0f });
 
-    // 3. Dynamic floating caster (cross + ring-like bars around local origin)
+    // 3. Dynamic floating casters (up to kVsmMaxDynamicCasters = 8 with varied orbits)
     {
-        ObjectBuilder b(scene, terracotta, 0.0f, 1.0f);
-        b.AddBox({ -1.35f, -0.18f, -0.25f }, { 1.35f, 0.18f, 0.25f }, terracotta);
-        b.AddBox({ -0.25f, -0.18f, -1.35f }, { 0.25f, 0.18f, 1.35f }, terracotta);
-        b.AddBox({ -0.45f, -0.35f, -0.45f }, { 0.45f, 0.35f, 0.45f }, darkMetal);
-        scene.floatingCasterLocalMin = b.localMin;
-        scene.floatingCasterLocalMax = b.localMax;
-        scene.floatingCasterObjectIndex = b.Commit(XMMatrixTranslation(2.5f, 5.2f, 1.5f));
+        struct DynamicSpec {
+            float orbitRadius;
+            float baseHeight;
+            float bobAmp;
+            float angularSpeed;
+            float bobSpeed;
+            float phaseOffset;
+            float centerX;
+            float centerZ;
+            float scale;
+            XMFLOAT3 primaryColor;
+        };
+        const DynamicSpec kDynSpecs[kVsmMaxDynamicCasters] = {
+            { 3.8f, 5.0f, 0.65f,  0.65f, 1.40f, 0.00f,  0.0f,  0.0f, 1.00f, terracotta },
+            { 7.2f, 4.4f, 0.55f, -0.52f, 1.15f, 1.10f,  0.0f, -1.0f, 0.85f, { 0.85f, 0.58f, 0.28f } },
+            { 5.6f, 6.2f, 0.70f,  0.48f, 0.95f, 2.25f, -3.5f, -2.5f, 0.78f, { 0.42f, 0.66f, 0.78f } },
+            { 6.4f, 3.8f, 0.45f, -0.72f, 1.55f, 3.40f,  4.0f,  1.5f, 0.72f, { 0.66f, 0.52f, 0.74f } },
+            { 11.5f, 5.8f, 0.85f, 0.36f, 1.05f, 0.65f,  0.0f, -4.0f, 0.92f, { 0.52f, 0.72f, 0.46f } },
+            { 9.5f, 4.6f, 0.60f, -0.44f, 1.30f, 1.85f, -8.0f,  3.5f, 0.80f, { 0.82f, 0.68f, 0.38f } },
+            { 10.2f, 5.2f, 0.75f, 0.40f, 0.90f, 4.10f,  8.5f, -4.5f, 0.82f, { 0.78f, 0.44f, 0.48f } },
+            { 14.0f, 6.8f, 0.95f,-0.30f, 0.85f, 5.20f,  0.0f,  4.5f, 1.05f, { 0.44f, 0.62f, 0.68f } },
+        };
+
+        scene.dynamicCasterCount = kVsmMaxDynamicCasters;
+        for (uint32_t i = 0; i < kVsmMaxDynamicCasters; ++i) {
+            const DynamicSpec& sp = kDynSpecs[i];
+            const float s = sp.scale;
+            ObjectBuilder b(scene, sp.primaryColor, 0.0f, 1.0f);
+            b.AddBox({ -1.35f * s, -0.18f * s, -0.25f * s }, { 1.35f * s, 0.18f * s, 0.25f * s }, sp.primaryColor);
+            b.AddBox({ -0.25f * s, -0.18f * s, -1.35f * s }, { 0.25f * s, 0.18f * s, 1.35f * s }, sp.primaryColor);
+            b.AddBox({ -0.45f * s, -0.35f * s, -0.45f * s }, { 0.45f * s, 0.35f * s, 0.45f * s }, darkMetal);
+
+            const float angle = sp.phaseOffset;
+            const float cx = sp.centerX + std::cos(angle) * sp.orbitRadius;
+            const float cz = sp.centerZ + std::sin(angle) * sp.orbitRadius;
+            const float cy = sp.baseHeight + std::sin(sp.phaseOffset) * sp.bobAmp;
+            const XMMATRIX initWorld = XMMatrixRotationY(angle * 1.5f) * XMMatrixTranslation(cx, cy, cz);
+
+            VsmDynamicCasterInfo info{};
+            info.localMin = b.localMin;
+            info.localMax = b.localMax;
+            info.orbitRadius = sp.orbitRadius;
+            info.baseHeight = sp.baseHeight;
+            info.bobAmplitude = sp.bobAmp;
+            info.angularSpeed = sp.angularSpeed;
+            info.bobSpeed = sp.bobSpeed;
+            info.phaseOffset = sp.phaseOffset;
+            info.centerX = sp.centerX;
+            info.centerZ = sp.centerZ;
+            info.objectIndex = b.Commit(initWorld, static_cast<float>(i));
+            scene.dynamicCasters[i] = info;
+        }
+
+        scene.floatingCasterObjectIndex = scene.dynamicCasters[0].objectIndex;
+        scene.floatingCasterLocalMin = scene.dynamicCasters[0].localMin;
+        scene.floatingCasterLocalMax = scene.dynamicCasters[0].localMax;
     }
 
     // 4. Near-field pillars around hero plaza

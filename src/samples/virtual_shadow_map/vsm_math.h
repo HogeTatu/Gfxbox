@@ -17,6 +17,7 @@ inline constexpr uint32_t kVsmPageTableEntries =
     kVsmMaxClipmapLevels * kVsmVirtualPagesPerAxis * kVsmVirtualPagesPerAxis; // 6144
 inline constexpr uint32_t kVsmMaxPhysicalPages = 1024; // 4096x4096 pool = 32x32 pages
 inline constexpr uint32_t kVsmMaxShadowDrawJobs = 16384;
+inline constexpr uint32_t kVsmMaxDynamicCasters = 8;
 
 enum class VsmVizMode : uint32_t {
     Shaded = 0,
@@ -24,7 +25,20 @@ enum class VsmVizMode : uint32_t {
     ClipmapLevel = 2,
     VirtualPageGrid = 3,
     PhysicalPoolPreview = 4,
+    CacheStatus = 5,
 };
+
+struct VsmPhysicalPageMetaGpu {
+    uint32_t state = 0;         // 0=Free, 1=Allocated
+    uint32_t level = 0;
+    int32_t worldPageX = 0;
+    int32_t worldPageY = 0;
+    uint32_t lastUsedFrame = 0;
+    uint32_t flags = 0;         // 0=Idle/Cached, 1=Hit, 2=DirtyRedrawn, 3=NewlyAllocated
+    uint32_t pad0 = 0;
+    uint32_t pad1 = 0;
+};
+static_assert(sizeof(VsmPhysicalPageMetaGpu) == 32);
 
 enum class VsmFilterMode : uint32_t {
     Hard = 0,
@@ -53,15 +67,31 @@ struct VsmClipmapParams {
 
 struct VsmObjectGpu {
     DirectX::XMFLOAT4X4 world{};
-    DirectX::XMFLOAT4 aabbMin{}; // xyz = world min, w = isDynamic
-    DirectX::XMFLOAT4 aabbMax{}; // xyz = world max, w = unused
-    DirectX::XMFLOAT4 color{};   // rgb = albedo, a = checkerPatternFlag
+    DirectX::XMFLOAT4 aabbMin{};     // xyz = world min, w = isDynamic
+    DirectX::XMFLOAT4 aabbMax{};     // xyz = world max, w = isActive
+    DirectX::XMFLOAT4 prevAabbMin{}; // xyz = prev frame world min, w = dynamic index
+    DirectX::XMFLOAT4 prevAabbMax{}; // xyz = prev frame world max, w = movedFlag
+    DirectX::XMFLOAT4 color{};       // rgb = albedo, a = checkerPatternFlag
     uint32_t indexCount = 0;
     uint32_t startIndex = 0;
     int32_t baseVertex = 0;
     uint32_t pad0 = 0;
 };
-static_assert(sizeof(VsmObjectGpu) == 128);
+static_assert(sizeof(VsmObjectGpu) == 160);
+
+struct VsmDynamicCasterInfo {
+    uint32_t objectIndex = 0;
+    DirectX::XMFLOAT3 localMin{};
+    DirectX::XMFLOAT3 localMax{};
+    float orbitRadius = 3.8f;
+    float baseHeight = 5.0f;
+    float bobAmplitude = 0.65f;
+    float angularSpeed = 0.65f;
+    float bobSpeed = 1.4f;
+    float phaseOffset = 0.0f;
+    float centerX = 0.0f;
+    float centerZ = 0.0f;
+};
 
 struct VsmVertex {
     DirectX::XMFLOAT3 position{};
@@ -80,7 +110,24 @@ struct VsmSceneData {
     uint32_t floatingCasterObjectIndex = 0;
     DirectX::XMFLOAT3 floatingCasterLocalMin{};
     DirectX::XMFLOAT3 floatingCasterLocalMax{};
+    std::array<VsmDynamicCasterInfo, kVsmMaxDynamicCasters> dynamicCasters{};
+    uint32_t dynamicCasterCount = 0;
 };
+
+// Toroidal index wrap: works correctly for negative world page coordinates.
+inline uint32_t VsmWrapPageCoord(int32_t worldPageCoord) {
+    return static_cast<uint32_t>(worldPageCoord) & (kVsmVirtualPagesPerAxis - 1u);
+}
+
+// Determines whether a wrapped virtual slot was pushed out of view by a clipmap origin scroll.
+bool IsVsmPageInvalidatedByScroll(
+    int32_t prevOriginX,
+    int32_t prevOriginY,
+    int32_t currOriginX,
+    int32_t currOriginY,
+    uint32_t wrappedX,
+    uint32_t wrappedY
+);
 
 std::array<VsmClipmapLevel, kVsmMaxClipmapLevels> ComputeVsmClipmaps(const VsmClipmapParams& params);
 
@@ -103,12 +150,16 @@ DirectX::XMFLOAT2 RemapVsmPageLocalToPoolNdc(
 // for per-page AABB culling, plus the grounded central hero and dynamic floating caster.
 VsmSceneData BuildVsmValidationScene(const MeshData& heroMesh);
 
-// Updates a dynamic object's world transform and recomputes its tight world-space AABB.
+// Updates a dynamic object's world transform and recomputes its tight world-space AABB,
+// saving previous bounds into prevAabbMin/prevAabbMax and flagging movement in prevAabbMax.w.
 void UpdateVsmDynamicObjectTransform(
     VsmObjectGpu& obj,
     const DirectX::XMFLOAT3& localMin,
     const DirectX::XMFLOAT3& localMax,
     DirectX::FXMMATRIX world
 );
+
+// Updates active/inactive status and orbital transforms for all dynamic casters in the scene.
+void UpdateVsmDynamicCasters(VsmSceneData& scene, float animationTime, uint32_t activeCount);
 
 } // namespace gfxbox

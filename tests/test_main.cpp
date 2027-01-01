@@ -635,12 +635,13 @@ void RunUnitTests() {
 
         // Validation scene geometry & AABBs
         const MeshData ico = MeshLoader::GenerateIcosphere(4);
-        const VsmSceneData vsmScene = BuildVsmValidationScene(ico);
+        VsmSceneData vsmScene = BuildVsmValidationScene(ico);
         GFX_EXPECT(!vsmScene.vertices.empty());
         GFX_EXPECT(!vsmScene.indices.empty() && (vsmScene.indices.size() % 3 == 0));
         GFX_EXPECT(vsmScene.objects.size() >= 10);
         GFX_EXPECT(vsmScene.heroObjectIndex < vsmScene.objects.size());
         GFX_EXPECT(vsmScene.floatingCasterObjectIndex < vsmScene.objects.size());
+        GFX_EXPECT(vsmScene.dynamicCasterCount == kVsmMaxDynamicCasters);
         GFX_EXPECT(vsmScene.boundsMax.x > vsmScene.boundsMin.x);
         GFX_EXPECT(vsmScene.boundsMax.y > vsmScene.boundsMin.y);
         GFX_EXPECT(vsmScene.boundsMax.z > vsmScene.boundsMin.z);
@@ -656,6 +657,60 @@ void RunUnitTests() {
                 GFX_EXPECT(static_cast<size_t>(obj.baseVertex) + relIdx < vsmScene.vertices.size());
             }
         }
+
+        // Toroidal wrapping (positive, negative, 32-periodicity)
+        GFX_EXPECT(VsmWrapPageCoord(0) == 0u);
+        GFX_EXPECT(VsmWrapPageCoord(31) == 31u);
+        GFX_EXPECT(VsmWrapPageCoord(32) == 0u);
+        GFX_EXPECT(VsmWrapPageCoord(35) == 3u);
+        GFX_EXPECT(VsmWrapPageCoord(-1) == 31u);
+        GFX_EXPECT(VsmWrapPageCoord(-32) == 0u);
+        GFX_EXPECT(VsmWrapPageCoord(-33) == 31u);
+        for (int32_t c = -100; c <= 100; ++c) {
+            const uint32_t w = VsmWrapPageCoord(c);
+            GFX_EXPECT(w < kVsmVirtualPagesPerAxis);
+            GFX_EXPECT(w == VsmWrapPageCoord(c + static_cast<int32_t>(kVsmVirtualPagesPerAxis)));
+            GFX_EXPECT(w == VsmWrapPageCoord(c - static_cast<int32_t>(kVsmVirtualPagesPerAxis)));
+        }
+
+        // Scroll invalidation checks
+        // 0 shift: nothing invalidated
+        GFX_EXPECT(!IsVsmPageInvalidatedByScroll(-16, -16, -16, -16, 0u, 0u));
+        GFX_EXPECT(!IsVsmPageInvalidatedByScroll(-16, -16, -16, -16, 16u, 16u));
+        // +1 X shift from -16 to -15: wrapped column of -16 (16) is pushed out, others survive
+        GFX_EXPECT(IsVsmPageInvalidatedByScroll(-16, -16, -15, -16, VsmWrapPageCoord(-16), 5u));
+        GFX_EXPECT(!IsVsmPageInvalidatedByScroll(-16, -16, -15, -16, VsmWrapPageCoord(-15), 5u));
+        // Diagonal shift (-1 X, +2 Y)
+        GFX_EXPECT(IsVsmPageInvalidatedByScroll(0, 0, -1, 2, 31u, 10u));
+        GFX_EXPECT(IsVsmPageInvalidatedByScroll(0, 0, -1, 2, 10u, 0u));
+        GFX_EXPECT(IsVsmPageInvalidatedByScroll(0, 0, -1, 2, 10u, 1u));
+        GFX_EXPECT(!IsVsmPageInvalidatedByScroll(0, 0, -1, 2, 10u, 2u));
+        // Large jump >= 32 invalidates all slots
+        GFX_EXPECT(IsVsmPageInvalidatedByScroll(-10, -10, 22, -10, 0u, 0u));
+        GFX_EXPECT(IsVsmPageInvalidatedByScroll(-10, -10, 22, -10, 22u, 22u));
+
+        // Dynamic casters 0 / 1 / 4 / 8 activation & prevAabb tracking
+        const uint32_t kCounts[] = { 0u, 1u, 4u, 8u };
+        for (uint32_t c : kCounts) {
+            UpdateVsmDynamicCasters(vsmScene, 0.5f, c);
+            uint32_t activeFound = 0u;
+            for (uint32_t i = 0; i < vsmScene.dynamicCasterCount; ++i) {
+                const VsmObjectGpu& dObj = vsmScene.objects[vsmScene.dynamicCasters[i].objectIndex];
+                if (dObj.aabbMax.w >= 0.5f) {
+                    ++activeFound;
+                }
+            }
+            GFX_EXPECT(activeFound == c);
+        }
+        // Moving frame sets movedFlag = 1; stationary frame sets movedFlag = 0
+        UpdateVsmDynamicCasters(vsmScene, 1.0f, 4u);
+        const VsmObjectGpu& dyn0AfterMove = vsmScene.objects[vsmScene.dynamicCasters[0].objectIndex];
+        const float movedMinX = dyn0AfterMove.aabbMin.x;
+        GFX_EXPECT(dyn0AfterMove.prevAabbMax.w >= 0.5f);
+        UpdateVsmDynamicCasters(vsmScene, 1.0f, 4u);
+        const VsmObjectGpu& dyn0Stationary = vsmScene.objects[vsmScene.dynamicCasters[0].objectIndex];
+        GFX_EXPECT(dyn0Stationary.prevAabbMax.w < 0.5f);
+        GFX_EXPECT(std::abs(dyn0Stationary.prevAabbMin.x - movedMinX) < 1e-5f);
     }
 
     std::printf("[PASS] Unit tests completed.\n");
@@ -712,9 +767,12 @@ void RunShaderTests() {
         { "shadow_csm/shadow_csm_evsm.hlsl", "CSConvertAndBlurH", "cs_6_0" },
         { "shadow_csm/shadow_csm_evsm.hlsl", "CSBlurV", "cs_6_0" },
         { "virtual_shadow_map/vsm_prepass.hlsl", "VSMain", "vs_6_0" },
-        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSClearPageTable", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSBeginFrameCache", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSInvalidateDynamicPages", "cs_6_0" },
         { "virtual_shadow_map/vsm_page_manage.hlsl", "CSMarkPages", "cs_6_0" },
-        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSAllocatePages", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSProcessCacheHits", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSGatherAvailableSlots", "cs_6_0" },
+        { "virtual_shadow_map/vsm_page_manage.hlsl", "CSAllocateNewPages", "cs_6_0" },
         { "virtual_shadow_map/vsm_page_manage.hlsl", "CSBuildShadowDraws", "cs_6_0" },
         { "virtual_shadow_map/vsm_shadow_raster.hlsl", "VSClearTile", "vs_6_0" },
         { "virtual_shadow_map/vsm_shadow_raster.hlsl", "VSShadow", "vs_6_0" },
@@ -1182,7 +1240,8 @@ void RunD3D12RegressionTests() {
         csm.OnShutdown(gfx);
     }
 
-    // Exercise VirtualShadowMapSample: paging, overflow fallback (512 pool), filter modes, viz modes, resize.
+    // Exercise VirtualShadowMapSample: persistent page cache, toroidal paging, dynamic dirty redraw,
+    // CacheStatus viz, Eviction/Overflow (512 pool), filter modes, and resize.
     {
         VirtualShadowMapSample vsm;
         GFX_EXPECT(vsm.OnInit(gfx));
@@ -1209,24 +1268,64 @@ void RunD3D12RegressionTests() {
             }
         };
 
+        // 1. Static scene (DynamicCasters=0, Cache=ON): must settle at 100% cache hit & 0 indirect draws!
         const std::filesystem::path shadedShot = std::filesystem::path("artifacts") / "test_vsm_shaded.png";
         vsm.SetFilterMode(VsmFilterMode::Pcf3x3);
         vsm.SetVizMode(VsmVizMode::Shaded);
-        renderVsmFrames(4, &shadedShot);
+        vsm.SetEnablePageCache(true);
+        vsm.SetDynamicCasterCount(0u);
+        renderVsmFrames(6, &shadedShot);
         GFX_EXPECT(vsm.Profiler().Metrics(0).valid);
         GFX_EXPECT(vsm.Profiler().Metrics(1).valid);
         GFX_EXPECT(vsm.Profiler().Metrics(2).valid);
         GFX_EXPECT(vsm.Profiler().Metrics(3).valid);
         GFX_EXPECT(vsm.LastRequestedPages() > 0u);
-        GFX_EXPECT(vsm.LastAllocatedPages() > 0u);
-        GFX_EXPECT(vsm.LastShadowDrawCount() > 0u);
+        GFX_EXPECT(vsm.LastPoolUsedPages() > 0u);
+        GFX_EXPECT(vsm.LastCacheHitPages() == vsm.LastRequestedPages());
+        GFX_EXPECT(vsm.LastDirtyRedrawnPages() == 0u);
+        GFX_EXPECT(vsm.LastNewlyAllocatedPages() == 0u);
+        GFX_EXPECT(vsm.LastShadowDrawCount() == 0u);
+        std::printf("[VSM] Static Cached: req=%u hit=%u dirty=%u new=%u draws=%u poolUsed=%u\n",
+            vsm.LastRequestedPages(), vsm.LastCacheHitPages(), vsm.LastDirtyRedrawnPages(),
+            vsm.LastNewlyAllocatedPages(), vsm.LastShadowDrawCount(), vsm.LastPoolUsedPages());
         VerifyPngFile(shadedShot, true);
+
+        // 2. Uncached mode: 0 hits, all requested pages newly allocated & drawn
+        vsm.SetEnablePageCache(false);
+        renderVsmFrames(4, nullptr);
+        GFX_EXPECT(vsm.LastCacheHitPages() == 0u);
+        GFX_EXPECT(vsm.LastNewlyAllocatedPages() > 0u);
+        GFX_EXPECT(vsm.LastShadowDrawCount() > 0u);
+        std::printf("[VSM] Static Uncached: req=%u hit=%u new=%u draws=%u\n",
+            vsm.LastRequestedPages(), vsm.LastCacheHitPages(),
+            vsm.LastNewlyAllocatedPages(), vsm.LastShadowDrawCount());
+
+        // 3. Cache=ON + InvalidateCache(): first frame after invalidate redraws; subsequent frame hits 100%
+        vsm.SetEnablePageCache(true);
+        vsm.InvalidateCache();
+        renderVsmFrames(5, nullptr);
+        GFX_EXPECT(vsm.LastCacheHitPages() == vsm.LastRequestedPages());
+
+        // 4. Dynamic casters 1 / 4 / 8 in Cached mode with CacheStatus visualization
+        vsm.SetPauseAnimation(false);
+        const std::filesystem::path cacheStatusShot = std::filesystem::path("artifacts") / "test_vsm_cache_status.png";
+        vsm.SetVizMode(VsmVizMode::CacheStatus);
+        const uint32_t kDynCounts[] = { 1u, 4u, 8u };
+        for (uint32_t dc : kDynCounts) {
+            vsm.SetDynamicCasterCount(dc);
+            renderVsmFrames(5, (dc == 4u) ? &cacheStatusShot : nullptr);
+            std::printf("[VSM] Dynamic=%u Cached: req=%u hit=%u dirty=%u new=%u draws=%u\n",
+                dc, vsm.LastRequestedPages(), vsm.LastCacheHitPages(),
+                vsm.LastDirtyRedrawnPages(), vsm.LastNewlyAllocatedPages(), vsm.LastShadowDrawCount());
+            GFX_EXPECT(vsm.LastRequestedPages() > 0u);
+        }
+        VerifyPngFile(cacheStatusShot, true);
 
         vsm.SetFilterMode(VsmFilterMode::Hard);
         renderVsmFrames(3, nullptr);
         vsm.SetFilterMode(VsmFilterMode::Pcf3x3);
 
-        // Viz modes
+        // 5. Other Viz modes
         vsm.SetVizMode(VsmVizMode::ShadowFactorOnly);
         renderVsmFrames(2, nullptr);
 
@@ -1245,13 +1344,14 @@ void RunD3D12RegressionTests() {
         renderVsmFrames(3, &poolShot);
         VerifyPngFile(poolShot, true);
 
-        // Physical pool resize: 512 (16 pages -> tests overflow path cleanly), 1024, 2048
-        vsm.SetVizMode(VsmVizMode::VirtualPageGrid);
+        // 6. Physical pool resize: 512 (16 pages -> tests eviction/overflow path cleanly), 1024, 2048
+        vsm.SetVizMode(VsmVizMode::CacheStatus);
         GFX_EXPECT(vsm.SetPhysicalPoolResolution(gfx, 512u));
         GFX_EXPECT(vsm.PhysicalPoolResolution() == 512u);
         renderVsmFrames(4, nullptr);
-        std::printf("[VSM] Pool 512 (16p): requested=%u, allocated=%u, overflow=%u, draws=%u\n",
-            vsm.LastRequestedPages(), vsm.LastAllocatedPages(), vsm.LastOverflowPages(), vsm.LastShadowDrawCount());
+        std::printf("[VSM] Pool 512 (16p): requested=%u, poolUsed=%u, evicted=%u, overflow=%u, draws=%u\n",
+            vsm.LastRequestedPages(), vsm.LastPoolUsedPages(), vsm.LastEvictedPages(),
+            vsm.LastOverflowPages(), vsm.LastShadowDrawCount());
 
         GFX_EXPECT(vsm.SetPhysicalPoolResolution(gfx, 1024u));
         GFX_EXPECT(vsm.PhysicalPoolResolution() == 1024u);

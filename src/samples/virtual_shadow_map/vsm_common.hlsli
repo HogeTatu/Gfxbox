@@ -6,16 +6,30 @@ static const uint VSM_VIRTUAL_PAGES = 32u;
 static const uint VSM_MAX_LEVELS = 6u;
 static const uint VSM_PAGES_PER_LEVEL = VSM_VIRTUAL_PAGES * VSM_VIRTUAL_PAGES; // 1024
 static const uint VSM_PAGE_TABLE_ENTRIES = VSM_MAX_LEVELS * VSM_PAGES_PER_LEVEL; // 6144
+static const uint VSM_MAX_PHYSICAL_PAGES = 1024u; // 4096x4096 pool = 32x32 pages
 
 static const uint VSM_PAGE_FLAG_REQUESTED = 1u;
 static const uint VSM_PAGE_FLAG_MAPPED = 2u;
-static const uint VSM_PAGE_FLAG_OVERFLOW = 4u;
+static const uint VSM_PAGE_FLAG_DIRTY = 4u;
+static const uint VSM_PAGE_FLAG_NEWLY_ALLOCATED = 8u;
+static const uint VSM_PAGE_FLAG_OVERFLOW = 16u;
+static const uint VSM_PAGE_FLAG_DIRTY_REDRAWN = 32u;
+static const uint VSM_PAGE_FLAGS_MASK = 0xFFu;
+
+static const uint VSM_PHYS_STATE_FREE = 0u;
+static const uint VSM_PHYS_STATE_ALLOCATED = 1u;
+
+static const uint VSM_PHYS_FLAG_IDLE_CACHED = 0u;
+static const uint VSM_PHYS_FLAG_HIT = 1u;
+static const uint VSM_PHYS_FLAG_DIRTY_REDRAWN = 2u;
+static const uint VSM_PHYS_FLAG_NEWLY_ALLOCATED = 3u;
 
 static const uint VSM_VIZ_SHADED = 0u;
 static const uint VSM_VIZ_SHADOW_FACTOR = 1u;
 static const uint VSM_VIZ_CLIPMAP_LEVEL = 2u;
 static const uint VSM_VIZ_VIRTUAL_PAGE_GRID = 3u;
 static const uint VSM_VIZ_PHYSICAL_POOL_PREVIEW = 4u;
+static const uint VSM_VIZ_CACHE_STATUS = 5u;
 
 static const uint VSM_FILTER_HARD = 0u;
 static const uint VSM_FILTER_PCF3X3 = 1u;
@@ -23,7 +37,7 @@ static const uint VSM_FILTER_PCF3X3 = 1u;
 struct VsmClipmapLevelGpu {
     row_major float4x4 lightViewProj;
     float4 params; // x = worldSize, y = pageWorldSize, z = texelWorldSize, w = orthoDepth
-    int4 origin;   // x = pageOriginX, y = pageOriginY, z = 0, w = 0
+    int4 origin;   // xy = currOrigin (pageOriginX, pageOriginY), zw = prevOrigin
 };
 
 struct VsmSceneCB {
@@ -52,19 +66,37 @@ struct VsmSceneCB {
 
     float normalOffsetBias;
     float level0WorldSize;
+    uint currentFrame;
+    uint forceFullInvalidate;
+
+    uint enablePageCache;
+    uint activeDynamicCount;
     uint pad0;
     uint pad1;
 };
 
 struct VsmObjectGpu {
     row_major float4x4 world;
-    float4 aabbMin; // xyz = world min, w = isDynamic
-    float4 aabbMax; // xyz = world max, w = unused
-    float4 color;   // rgb = albedo, a = checkerPatternFlag
+    float4 aabbMin;     // xyz = world min, w = isDynamic
+    float4 aabbMax;     // xyz = world max, w = isActive
+    float4 prevAabbMin; // xyz = prev frame world min, w = dynamic index
+    float4 prevAabbMax; // xyz = prev frame world max, w = movedFlag
+    float4 color;       // rgb = albedo, a = checkerPatternFlag
     uint indexCount;
     uint startIndex;
     int baseVertex;
     uint pad0;
+};
+
+struct VsmPhysicalPageMetaGpu {
+    uint state;         // 0=Free, 1=Allocated
+    uint level;
+    int worldPageX;
+    int worldPageY;
+    uint lastUsedFrame;
+    uint flags;         // 0=Idle/Cached, 1=Hit, 2=DirtyRedrawn, 3=NewlyAllocated
+    uint pad0;
+    uint pad1;
 };
 
 struct VsmAllocatedPage {
@@ -102,7 +134,7 @@ struct VsmShadowIndirectCommand {
 };
 
 uint PackPageTableEntry(uint flags, uint px, uint py) {
-    return (flags & 0x7u) | ((px & 0xFFu) << 8u) | ((py & 0xFFu) << 16u);
+    return (flags & VSM_PAGE_FLAGS_MASK) | ((px & 0xFFu) << 8u) | ((py & 0xFFu) << 16u);
 }
 
 uint2 UnpackPhysPage(uint entry) {
@@ -111,6 +143,37 @@ uint2 UnpackPhysPage(uint entry) {
 
 uint PageTableIndex(uint level, uint vx, uint vy) {
     return level * VSM_PAGES_PER_LEVEL + vy * VSM_VIRTUAL_PAGES + vx;
+}
+
+uint VsmWrapPageCoord(int worldPageCoord) {
+    return uint(worldPageCoord) & (VSM_VIRTUAL_PAGES - 1u);
+}
+
+// Note: LightNdcToUv flips Y so localY = 0 corresponds to maxY = origin.y + 31 and localY = 31 to minY = origin.y.
+int2 VsmLocalToWorldPage(uint localX, uint localY, int2 origin) {
+    return int2(origin.x + int(localX), origin.y + int((VSM_VIRTUAL_PAGES - 1u) - localY));
+}
+
+uint2 VsmLocalToWrappedPage(uint localX, uint localY, int2 origin) {
+    int2 wp = VsmLocalToWorldPage(localX, localY, origin);
+    return uint2(VsmWrapPageCoord(wp.x), VsmWrapPageCoord(wp.y));
+}
+
+uint2 VsmWrappedToLocalPage(uint wrappedX, uint wrappedY, int2 origin) {
+    uint mask = VSM_VIRTUAL_PAGES - 1u;
+    uint lx = (wrappedX - VsmWrapPageCoord(origin.x)) & mask;
+    uint lyFromBottom = (wrappedY - VsmWrapPageCoord(origin.y)) & mask;
+    return uint2(lx, mask - lyFromBottom);
+}
+
+bool IsVsmPageInvalidatedByScroll(int2 prevOrigin, int2 currOrigin, uint wrappedX, uint wrappedY) {
+    uint mask = VSM_VIRTUAL_PAGES - 1u;
+    int prevLocalX = int((wrappedX - VsmWrapPageCoord(prevOrigin.x)) & mask);
+    int prevLocalY = int((wrappedY - VsmWrapPageCoord(prevOrigin.y)) & mask);
+    int prevWorldX = prevOrigin.x + prevLocalX;
+    int prevWorldY = prevOrigin.y + prevLocalY;
+    return prevWorldX < currOrigin.x || prevWorldX >= (currOrigin.x + int(VSM_VIRTUAL_PAGES)) ||
+           prevWorldY < currOrigin.y || prevWorldY >= (currOrigin.y + int(VSM_VIRTUAL_PAGES));
 }
 
 float2 ComputeVsmPageLocalNdc(float2 lightNdc, uint vx, uint vy) {

@@ -26,16 +26,19 @@ constexpr const char* kPoolResLabels[] = {
     "4096 x 4096 (1024p)",
 };
 
+constexpr uint32_t kDynamicCountChoices[] = { 0u, 1u, 4u, 8u };
+constexpr const char* kDynamicCountLabels[] = { "0 (Static)", "1", "4", "8" };
+
 constexpr uint32_t kSrvSlotMainDepth = 0u;
 constexpr uint32_t kSrvSlotPhysicalPool = 1u;
-constexpr uint32_t kUavSlotBase = 2u; // 2..8 (7 UAVs)
-constexpr uint32_t kUavSlotCount = 7u;
-constexpr uint32_t kSrvUavHeapCount = 13u;
+constexpr uint32_t kUavSlotBase = 2u; // 2..11 (10 UAVs)
+constexpr uint32_t kUavSlotCount = 10u;
+constexpr uint32_t kSrvUavHeapCount = 12u;
 
 struct VsmClipmapLevelGpu {
     XMFLOAT4X4 lightViewProj{};
-    XMFLOAT4 params{}; // x=worldSize, y=pageWorldSize, z=texelWorldSize, w=orthoDepth
-    int32_t origin[4]{}; // x=pageOriginX, y=pageOriginY
+    XMFLOAT4 params{};   // x=worldSize, y=pageWorldSize, z=texelWorldSize, w=orthoDepth
+    int32_t origin[4]{}; // xy=currOrigin, zw=prevOrigin
 };
 static_assert(sizeof(VsmClipmapLevelGpu) == 96);
 
@@ -65,10 +68,15 @@ struct VsmSceneCB {
 
     float normalOffsetBias = 1.25f;
     float level0WorldSize = 16.0f;
+    uint32_t currentFrame = 0;
+    uint32_t forceFullInvalidate = 1;
+
+    uint32_t enablePageCache = 1;
+    uint32_t activeDynamicCount = 1;
     uint32_t pad0 = 0;
     uint32_t pad1 = 0;
 };
-static_assert(sizeof(VsmSceneCB) == 864);
+static_assert(sizeof(VsmSceneCB) == 880);
 constexpr UINT64 kSceneCbAlignedSize = (sizeof(VsmSceneCB) + 255ull) & ~255ull;
 
 struct VsmAllocatedPageGpu {
@@ -101,7 +109,7 @@ struct VsmShadowIndirectCommandGpu {
 };
 static_assert(sizeof(VsmShadowIndirectCommandGpu) == 24);
 
-constexpr uint32_t kStatsUintCount = 8u;
+constexpr uint32_t kStatsUintCount = 16u;
 constexpr UINT64 kStatsByteSize = kStatsUintCount * sizeof(uint32_t);
 
 void TransitionBarrier(
@@ -347,7 +355,10 @@ void VirtualShadowMapSample::OnShutdown(GfxContext& /*gfx*/) {
     statsReadbackValid_.fill(false);
 
     pageTableBuffer_.Reset();
+    physicalMetaBuffer_.Reset();
     allocatedPagesBuffer_.Reset();
+    freeSlotsBuffer_.Reset();
+    evictSlotsBuffer_.Reset();
     drawJobsBuffer_.Reset();
     shadowIndirectArgsBuffer_.Reset();
     shadowDrawCountBuffer_.Reset();
@@ -369,9 +380,12 @@ void VirtualShadowMapSample::OnShutdown(GfxContext& /*gfx*/) {
     clearTilePso_.Reset();
     shadowRasterRootSig_.Reset();
     buildShadowDrawsPso_.Reset();
-    allocatePagesPso_.Reset();
+    allocateNewPagesPso_.Reset();
+    gatherAvailableSlotsPso_.Reset();
+    processCacheHitsPso_.Reset();
     markPagesPso_.Reset();
-    clearPageTablePso_.Reset();
+    invalidateDynamicPso_.Reset();
+    beginFrameCachePso_.Reset();
     pageManageRootSig_.Reset();
     prepassPso_.Reset();
     prepassRootSig_.Reset();
@@ -391,18 +405,29 @@ void VirtualShadowMapSample::OnUpdate(const FrameContext& frame) {
         animationTime_ += frame.deltaSeconds;
     }
 
-    if (scene_.floatingCasterObjectIndex < scene_.objects.size()) {
-        const float angle = animationTime_ * 0.65f;
-        const float cx = std::cos(angle) * 3.8f;
-        const float cz = std::sin(angle) * 3.8f;
-        const float cy = 5.0f + std::sin(animationTime_ * 1.4f) * 0.65f;
-        const XMMATRIX world = XMMatrixRotationY(angle * 1.5f) * XMMatrixTranslation(cx, cy, cz);
-        UpdateVsmDynamicObjectTransform(
-            scene_.objects[scene_.floatingCasterObjectIndex],
-            scene_.floatingCasterLocalMin,
-            scene_.floatingCasterLocalMax,
-            world);
-    }
+    UpdateVsmDynamicCasters(scene_, animationTime_, activeDynamicCount_);
+}
+
+GpuPathSnapshot VirtualShadowMapSample::BuildLiveSnapshot() const {
+    const GpuPassMetrics& m0 = gpuProfiler_.Metrics(0);
+    const GpuPassMetrics& m1 = gpuProfiler_.Metrics(1);
+    const GpuPassMetrics& m2 = gpuProfiler_.Metrics(2);
+    const GpuPassMetrics& m3 = gpuProfiler_.Metrics(3);
+
+    GpuPathSnapshot snap{};
+    snap.valid = m0.valid && m1.valid && m2.valid && m3.valid;
+    snap.gpuLastMs = m0.lastMs + m1.lastMs + m2.lastMs + m3.lastMs;
+    snap.gpuTotalMs = m0.avgMs + m1.avgMs + m2.avgMs + m3.avgMs;
+    snap.gpuSubPass0Ms = m1.lastMs; // Pass 1: Mark & Alloc CS
+    snap.gpuSubPass1Ms = m2.lastMs; // Pass 2: Clear & Raster
+    snap.emittedPrimitives = m2.iaPrimitives;
+    snap.cInvocations = m2.cInvocations;
+    snap.cPrimitives = m2.cPrimitives;
+    snap.vsInvocations = m2.vsInvocations;
+    snap.csInvocations = m1.csInvocations;
+    snap.psInvocations = m3.psInvocations;
+    snap.cameraHash = ComputeCameraPoseHash(camera_.Position(), camera_.Forward());
+    return snap;
 }
 
 void VirtualShadowMapSample::TransitionTrackedBuffer(
@@ -433,16 +458,50 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
         uint32_t* raw = nullptr;
         if (SUCCEEDED(statsReadbackBuffers_[frameIdx]->Map(0, &readRange, reinterpret_cast<void**>(&raw))) && raw) {
             lastRequestedPages_ = raw[0];
-            lastAllocatedPages_ = std::min(raw[1], poolCapacity);
+            lastAllocatedPages_ = std::min(raw[1], poolCapacity); // pages rendered this frame
             lastOverflowPages_ = raw[2];
             lastShadowDrawCount_ = std::min(raw[3], kVsmMaxShadowDrawJobs);
             lastDroppedDrawJobs_ = raw[4];
+            lastCacheHitPages_ = raw[5];
+            lastDirtyRedrawnPages_ = raw[6];
+            lastNewlyAllocatedPages_ = raw[7];
+            lastEvictedPages_ = raw[8];
+            lastPoolUsedPages_ = std::min(raw[9], poolCapacity);
             const D3D12_RANGE emptyWrite{ 0, 0 };
             statsReadbackBuffers_[frameIdx]->Unmap(0, &emptyWrite);
         }
     }
 
-    // 2. Upload constant buffer & object buffer for this frame.
+    liveSnapshot_ = BuildLiveSnapshot();
+    if (abBenchmark_.IsRunning()) {
+        bool pathChanged = false;
+        const uint32_t curPath = enablePageCache_ ? 0u : 1u;
+        const uint32_t nextPath = abBenchmark_.Tick(curPath, liveSnapshot_, gpuProfiler_, pathChanged);
+        if (pathChanged) {
+            enablePageCache_ = (nextPath == 0u);
+            forceFullInvalidate_ = true;
+            statsReadbackValid_.fill(false);
+        }
+    }
+
+    // 2. Detect full invalidation triggers & advance cache frame counter.
+    ++currentFrameNumber_;
+    if (currentFrameNumber_ == 0u) {
+        currentFrameNumber_ = 1u;
+        forceFullInvalidate_ = true;
+    }
+
+    const bool lightChanged =
+        std::abs(lightAzimuthDeg_ - prevLightAzimuthDeg_) > 1e-4f ||
+        std::abs(lightElevationDeg_ - prevLightElevationDeg_) > 1e-4f;
+    const bool clipmapChanged =
+        levelCount_ != prevLevelCount_ ||
+        std::abs(level0WorldSize_ - prevLevel0WorldSize_) > 1e-4f;
+
+    const bool doFullInvalidate =
+        forceFullInvalidate_ || !enablePageCache_ || !hasPrevOrigins_ || lightChanged || clipmapChanged;
+
+    // 3. Upload constant buffer & object buffer for this frame.
     const XMFLOAT3 lightDir = ComputeLightDirTowardLight();
     const XMMATRIX camView = camera_.ViewMatrix();
     const XMMATRIX camProj = camera_.ProjectionMatrix();
@@ -472,9 +531,17 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
         };
         cb.levels[lv].origin[0] = clipmaps[lv].pageOriginX;
         cb.levels[lv].origin[1] = clipmaps[lv].pageOriginY;
-        cb.levels[lv].origin[2] = 0;
-        cb.levels[lv].origin[3] = 0;
+        cb.levels[lv].origin[2] = hasPrevOrigins_ ? prevOriginX_[lv] : clipmaps[lv].pageOriginX;
+        cb.levels[lv].origin[3] = hasPrevOrigins_ ? prevOriginY_[lv] : clipmaps[lv].pageOriginY;
+        prevOriginX_[lv] = clipmaps[lv].pageOriginX;
+        prevOriginY_[lv] = clipmaps[lv].pageOriginY;
     }
+    hasPrevOrigins_ = true;
+    prevLightAzimuthDeg_ = lightAzimuthDeg_;
+    prevLightElevationDeg_ = lightElevationDeg_;
+    prevLevelCount_ = levelCount_;
+    prevLevel0WorldSize_ = level0WorldSize_;
+    forceFullInvalidate_ = false;
 
     const XMFLOAT3 camPos = camera_.Position();
     cb.cameraPos = { camPos.x, camPos.y, camPos.z, std::tan(camera_.FovYRadians() * 0.5f) };
@@ -493,6 +560,10 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
     cb.slopeScaledBias = slopeScaledBias_;
     cb.normalOffsetBias = normalOffsetBias_;
     cb.level0WorldSize = level0WorldSize_;
+    cb.currentFrame = currentFrameNumber_;
+    cb.forceFullInvalidate = doFullInvalidate ? 1u : 0u;
+    cb.enablePageCache = enablePageCache_ ? 1u : 0u;
+    cb.activeDynamicCount = activeDynamicCount_;
 
     {
         void* mapped = nullptr;
@@ -550,16 +621,22 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
     cmd->SetGraphicsRootShaderResourceView(2, objectsAddr);
     for (uint32_t i = 0; i < cb.objectCount; ++i) {
         const VsmObjectGpu& obj = scene_.objects[i];
+        if (obj.aabbMax.w < 0.5f) {
+            continue;
+        }
         cmd->SetGraphicsRoot32BitConstant(1, i, 0);
         cmd->DrawIndexedInstanced(obj.indexCount, 1, obj.startIndex, obj.baseVertex, 0);
     }
 
     gpuProfiler_.EndPass(cmd, frameIdx, 0u);
 
-    // --- Pass 1: VSM Mark, Allocate & Build Indirect Shadow Draws (Compute) ---
+    // --- Pass 1: VSM Persistent Cache Manage, Mark, Hit/Dirty/Alloc & Build Indirect Shadow Draws ---
     TransitionTrackedBuffer(cmd, mainDepthBuffer_.Get(), mainDepthState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     TransitionTrackedBuffer(cmd, pageTableBuffer_.Get(), pageTableState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TransitionTrackedBuffer(cmd, physicalMetaBuffer_.Get(), physicalMetaState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     TransitionTrackedBuffer(cmd, allocatedPagesBuffer_.Get(), allocatedPagesState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TransitionTrackedBuffer(cmd, freeSlotsBuffer_.Get(), freeSlotsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TransitionTrackedBuffer(cmd, evictSlotsBuffer_.Get(), evictSlotsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     TransitionTrackedBuffer(cmd, drawJobsBuffer_.Get(), drawJobsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     TransitionTrackedBuffer(cmd, shadowIndirectArgsBuffer_.Get(), shadowIndirectArgsState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     TransitionTrackedBuffer(cmd, shadowDrawCountBuffer_.Get(), shadowDrawCountState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -574,27 +651,49 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
     cmd->SetComputeRootDescriptorTable(2, mainDepthSrvGpu);
     cmd->SetComputeRootDescriptorTable(3, uavTableGpu);
 
-    // 1a. Clear Page Table & counters
-    cmd->SetPipelineState(clearPageTablePso_.Get());
+    // 1a. BeginFrameCache: reset stats/counters & invalidate scrolled toroidal rows/cols (or full reset)
+    cmd->SetPipelineState(beginFrameCachePso_.Get());
     cmd->Dispatch((kVsmPageTableEntries + 63u) / 64u, 1u, 1u);
     UavBarrier(cmd, pageTableBuffer_.Get());
+    UavBarrier(cmd, physicalMetaBuffer_.Get());
     UavBarrier(cmd, statsBuffer_.Get());
     UavBarrier(cmd, shadowDrawCountBuffer_.Get());
     UavBarrier(cmd, clearIndirectArgsBuffer_.Get());
 
-    // 1b. Mark requested virtual pages from main depth buffer
+    // 1b. InvalidateDynamicPages: mark prev+curr AABBs of moved active dynamic casters dirty
+    cmd->SetPipelineState(invalidateDynamicPso_.Get());
+    cmd->Dispatch((cb.objectCount + 63u) / 64u, 1u, 1u);
+    UavBarrier(cmd, pageTableBuffer_.Get());
+
+    // 1c. MarkPages: mark requested toroidal virtual pages from main depth buffer
     cmd->SetPipelineState(markPagesPso_.Get());
     cmd->Dispatch((cb.viewportWidth + 7u) / 8u, (cb.viewportHeight + 7u) / 8u, 1u);
     UavBarrier(cmd, pageTableBuffer_.Get());
 
-    // 1c. Allocate physical pool pages
-    cmd->SetPipelineState(allocatePagesPso_.Get());
+    // 1d. ProcessCacheHits: classify mapped+requested as Hit or DirtyRedrawn, update lastUsedFrame
+    cmd->SetPipelineState(processCacheHitsPso_.Get());
     cmd->Dispatch((kVsmPageTableEntries + 63u) / 64u, 1u, 1u);
     UavBarrier(cmd, pageTableBuffer_.Get());
+    UavBarrier(cmd, physicalMetaBuffer_.Get());
     UavBarrier(cmd, allocatedPagesBuffer_.Get());
     UavBarrier(cmd, statsBuffer_.Get());
 
-    // 1d. Build indirect shadow draw jobs (object x allocated page AABB culling)
+    // 1e. GatherAvailableSlots: collect free & evictable physical slots
+    cmd->SetPipelineState(gatherAvailableSlotsPso_.Get());
+    cmd->Dispatch((poolCapacity + 63u) / 64u, 1u, 1u);
+    UavBarrier(cmd, freeSlotsBuffer_.Get());
+    UavBarrier(cmd, evictSlotsBuffer_.Get());
+    UavBarrier(cmd, statsBuffer_.Get());
+
+    // 1f. AllocateNewPages: assign free or LRU-evicted slots to unmapped requested pages
+    cmd->SetPipelineState(allocateNewPagesPso_.Get());
+    cmd->Dispatch((kVsmPageTableEntries + 63u) / 64u, 1u, 1u);
+    UavBarrier(cmd, pageTableBuffer_.Get());
+    UavBarrier(cmd, physicalMetaBuffer_.Get());
+    UavBarrier(cmd, allocatedPagesBuffer_.Get());
+    UavBarrier(cmd, statsBuffer_.Get());
+
+    // 1g. BuildShadowDraws: generate Clear & Shadow indirect draws only for DirtyRedrawn + NewlyAllocated pages
     cmd->SetPipelineState(buildShadowDrawsPso_.Get());
     cmd->Dispatch((cb.objectCount + 7u) / 8u, (poolCapacity + 7u) / 8u, 1u);
 
@@ -611,6 +710,7 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
     statsReadbackValid_[frameIdx] = true;
     TransitionTrackedBuffer(cmd, statsBuffer_.Get(), statsState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     TransitionTrackedBuffer(cmd, pageTableBuffer_.Get(), pageTableState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    TransitionTrackedBuffer(cmd, physicalMetaBuffer_.Get(), physicalMetaState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     // --- Pass 2: Allocated Physical Page Clear & Indirect VSM Shadow Raster ---
     TransitionTrackedBuffer(cmd, physicalPool_.Get(), physicalPoolState_, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -669,6 +769,7 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
         cmd->SetGraphicsRootConstantBufferView(0, sceneCbAddr);
         cmd->SetGraphicsRootDescriptorTable(1, physPoolSrvGpu);
         cmd->SetGraphicsRootShaderResourceView(2, statsBuffer_->GetGPUVirtualAddress());
+        cmd->SetGraphicsRootShaderResourceView(3, physicalMetaBuffer_->GetGPUVirtualAddress());
         cmd->DrawInstanced(3, 1, 0, 0);
     } else {
         cmd->SetGraphicsRootSignature(mainRootSig_.Get());
@@ -681,6 +782,9 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
         cmd->IASetIndexBuffer(&sceneMesh_.ibv);
         for (uint32_t i = 0; i < cb.objectCount; ++i) {
             const VsmObjectGpu& obj = scene_.objects[i];
+            if (obj.aabbMax.w < 0.5f) {
+                continue;
+            }
             cmd->SetGraphicsRoot32BitConstant(1, i, 0);
             cmd->DrawIndexedInstanced(obj.indexCount, 1, obj.startIndex, obj.baseVertex, 0);
         }
@@ -692,21 +796,40 @@ void VirtualShadowMapSample::OnRender(GfxContext& /*gfx*/, const FrameContext& f
 
 void VirtualShadowMapSample::OnGui(GfxContext& gfx) {
     ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(320.0f, 520.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Virtual Shadow Maps (Clipmap VSM)");
+    ImGui::SetNextWindowSize(ImVec2(340.0f, 640.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Virtual Shadow Maps Controls");
 
     if (!shaderError_.empty()) {
         ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Shader Error: %s", shaderError_.c_str());
     }
 
-    ImGui::Text("Phase 1: On-Demand GPU-Driven Paging (SM 6.0)");
+    ImGui::Text("Phase 2: Persistent Page Cache & Dirty Redraw");
     ImGui::Separator();
+
+    // Persistent Page Cache controls
+    if (ImGui::CollapsingHeader("Persistent Page Cache", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const bool runningAb = abBenchmark_.IsRunning();
+        ImGui::BeginDisabled(runningAb);
+        bool cacheOn = enablePageCache_;
+        if (ImGui::Checkbox("Enable Page Cache", &cacheOn)) {
+            SetEnablePageCache(cacheOn);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Invalidate Cache")) {
+            InvalidateCache();
+        }
+        if (ImGui::Combo("Dynamic Casters", &dynamicCountIndex_, kDynamicCountLabels, _countof(kDynamicCountLabels))) {
+            SetDynamicCasterCount(kDynamicCountChoices[dynamicCountIndex_]);
+        }
+        ImGui::Checkbox("Pause Dynamic Casters", &pauseAnimation_);
+    }
 
     // Clipmap & Physical Pool controls
     if (ImGui::CollapsingHeader("Clipmap & Physical Page Pool", ImGuiTreeNodeFlags_DefaultOpen)) {
         int lvCount = static_cast<int>(levelCount_);
         if (ImGui::SliderInt("Clipmap Levels", &lvCount, 1, static_cast<int>(kVsmMaxClipmapLevels))) {
-            levelCount_ = static_cast<uint32_t>(lvCount);
+            SetClipmapLevelCount(static_cast<uint32_t>(lvCount));
         }
         ImGui::SliderFloat("Level 0 World Size (m)", &level0WorldSize_, 8.0f, 64.0f, "%.1f m");
         ImGui::SliderFloat("Clipmap LOD Bias", &clipmapLodBias_, -2.0f, 2.0f, "%.2f");
@@ -716,7 +839,7 @@ void VirtualShadowMapSample::OnGui(GfxContext& gfx) {
     }
 
     // Filter & Bias
-    if (ImGui::CollapsingHeader("Filter, Bias & Lighting", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Filter, Bias & Lighting")) {
         const char* filterItems[] = { "Hard (1-tap)", "PCF 3x3 (tile-clamped)" };
         int filterIdx = static_cast<int>(filterMode_);
         if (ImGui::Combo("Filter Mode", &filterIdx, filterItems, _countof(filterItems))) {
@@ -727,7 +850,6 @@ void VirtualShadowMapSample::OnGui(GfxContext& gfx) {
         ImGui::SliderFloat("Slope-Scaled Bias", &slopeScaledBias_, 0.0f, 0.04f, "%.4f");
         ImGui::SliderFloat("Light Azimuth", &lightAzimuthDeg_, 0.0f, 360.0f, "%.1f deg");
         ImGui::SliderFloat("Light Elevation", &lightElevationDeg_, 10.0f, 88.0f, "%.1f deg");
-        ImGui::Checkbox("Pause Dynamic Caster", &pauseAnimation_);
     }
 
     // Visualization
@@ -738,6 +860,7 @@ void VirtualShadowMapSample::OnGui(GfxContext& gfx) {
             "Clipmap Level",
             "Virtual Page Grid",
             "Physical Pool Preview",
+            "Cache Status",
         };
         int vizIdx = static_cast<int>(vizMode_);
         if (ImGui::Combo("Viz Mode", &vizIdx, vizItems, _countof(vizItems))) {
@@ -787,19 +910,26 @@ void VirtualShadowMapSample::OnGui(GfxContext& gfx) {
     }
 
     // GPU Stats & Pass Timings
-    if (ImGui::CollapsingHeader("VSM Statistics & GPU Profiling", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("VSM Cache Statistics & Profiling", ImGuiTreeNodeFlags_DefaultOpen)) {
         const uint32_t pagesPerAxis = std::max(1u, poolResolution_ / kVsmPageSize);
         const uint32_t capacity = pagesPerAxis * pagesPerAxis;
-        const float utilPct = 100.0f * static_cast<float>(lastAllocatedPages_) / static_cast<float>(capacity);
+        const float utilPct = 100.0f * static_cast<float>(lastPoolUsedPages_) / static_cast<float>(capacity);
+        const float hitRatePct = (lastRequestedPages_ > 0u)
+            ? (100.0f * static_cast<float>(lastCacheHitPages_) / static_cast<float>(lastRequestedPages_))
+            : 0.0f;
 
-        ImGui::Text("Requested Pages: %u", lastRequestedPages_);
-        ImGui::Text("Allocated Pages: %u / %u (%.1f%%)", lastAllocatedPages_, capacity, utilPct);
+        ImGui::Text("Requested: %u", lastRequestedPages_);
+        ImGui::Text("Cache Hit: %u (%.1f%%)", lastCacheHitPages_, hitRatePct);
+        ImGui::Text("Dirty Redrawn: %u", lastDirtyRedrawnPages_);
+        ImGui::Text("Newly Allocated: %u", lastNewlyAllocatedPages_);
+        ImGui::Text("Evicted: %u", lastEvictedPages_);
         if (lastOverflowPages_ > 0u) {
-            ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.85f, 1.0f), "Overflow Pages: %u (Coarse Fallback Active)", lastOverflowPages_);
+            ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.85f, 1.0f), "Overflow: %u (Coarse Fallback)", lastOverflowPages_);
         } else {
-            ImGui::Text("Overflow Pages: 0");
+            ImGui::Text("Overflow: 0");
         }
-        ImGui::Text("Indirect Shadow Draws: %u / %u", lastShadowDrawCount_, kVsmMaxShadowDrawJobs);
+        ImGui::Text("Pool Used / Cap: %u / %u (%.1f%%)", lastPoolUsedPages_, capacity, utilPct);
+        ImGui::Text("Indirect Draws: %u / %u", lastShadowDrawCount_, kVsmMaxShadowDrawJobs);
         if (lastDroppedDrawJobs_ > 0u) {
             ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.20f, 1.0f), "Dropped Draw Jobs: %u", lastDroppedDrawJobs_);
         }
@@ -814,6 +944,26 @@ void VirtualShadowMapSample::OnGui(GfxContext& gfx) {
         ImGui::Text("Pass 2 VSM Clear & Raster:  %.3f ms", p2);
         ImGui::Text("Pass 3 Main Shading:        %.3f ms", p3);
         ImGui::Text("Total GPU:                  %.3f ms", p0 + p1 + p2 + p3);
+    }
+
+    // GPU A/B Compare: VSM Cached vs VSM Uncached (same camera)
+    if (ImGui::CollapsingHeader("A/B Compare: Cached vs Uncached", ImGuiTreeNodeFlags_DefaultOpen)) {
+        GpuAbUiDesc desc{};
+        desc.pathALabel = "VSM Cached";
+        desc.pathBLabel = "VSM Uncached";
+        desc.pathASupported = true;
+        desc.showComputeSubPass = true;
+        desc.vsOnlyComparison = true;
+        desc.currentPathIndex = enablePageCache_ ? 0u : 1u;
+        desc.liveCameraHash = ComputeCameraPoseHash(camera_.Position(), camera_.Forward());
+
+        DrawGpuAbCompareUi(desc, gpuProfiler_, abBenchmark_, liveSnapshot_);
+        if (abBenchmark_.snapshotA.valid && abBenchmark_.snapshotB.valid && gpuProfiler_.IsTimestampSupported()) {
+            ImGui::Text("Pass 1 (CS)  Cached %.3f ms vs Uncached %.3f ms",
+                abBenchmark_.snapshotA.gpuSubPass0Ms, abBenchmark_.snapshotB.gpuSubPass0Ms);
+            ImGui::Text("Pass 2 (Ras) Cached %.3f ms vs Uncached %.3f ms",
+                abBenchmark_.snapshotA.gpuSubPass1Ms, abBenchmark_.snapshotB.gpuSubPass1Ms);
+        }
     }
 
     ImGui::End();
@@ -833,13 +983,39 @@ bool VirtualShadowMapSample::SetPhysicalPoolResolution(GfxContext& gfx, uint32_t
             poolResIndex_ = i;
         }
     }
+    forceFullInvalidate_ = true;
+    hasPrevOrigins_ = false;
     statsReadbackValid_.fill(false);
     gpuProfiler_.ResetHistory();
     return CreatePhysicalPool(gfx, resolution);
 }
 
 void VirtualShadowMapSample::SetClipmapLevelCount(uint32_t count) {
-    levelCount_ = std::clamp(count, 1u, kVsmMaxClipmapLevels);
+    const uint32_t clamped = std::clamp(count, 1u, kVsmMaxClipmapLevels);
+    if (clamped != levelCount_) {
+        levelCount_ = clamped;
+        forceFullInvalidate_ = true;
+    }
+}
+
+void VirtualShadowMapSample::SetEnablePageCache(bool enable) {
+    if (enable != enablePageCache_) {
+        enablePageCache_ = enable;
+        forceFullInvalidate_ = true;
+    }
+}
+
+void VirtualShadowMapSample::SetDynamicCasterCount(uint32_t count) {
+    const uint32_t clamped = std::min(count, kVsmMaxDynamicCasters);
+    if (clamped != activeDynamicCount_) {
+        activeDynamicCount_ = clamped;
+        forceFullInvalidate_ = true;
+        for (int i = 0; i < 4; ++i) {
+            if (kDynamicCountChoices[i] == clamped) {
+                dynamicCountIndex_ = i;
+            }
+        }
+    }
 }
 
 bool VirtualShadowMapSample::CreateDescriptorHeaps(GfxContext& gfx) {
@@ -884,11 +1060,17 @@ bool VirtualShadowMapSample::BuildPipelines(GfxContext& gfx) {
 
     const auto prepassVs = compile("virtual_shadow_map/vsm_prepass.hlsl", "VSMain", "vs_6_0");
     if (!prepassVs.success) return false;
-    const auto csClear = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSClearPageTable", "cs_6_0");
-    if (!csClear.success) return false;
+    const auto csBegin = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSBeginFrameCache", "cs_6_0");
+    if (!csBegin.success) return false;
+    const auto csInvDyn = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSInvalidateDynamicPages", "cs_6_0");
+    if (!csInvDyn.success) return false;
     const auto csMark = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSMarkPages", "cs_6_0");
     if (!csMark.success) return false;
-    const auto csAlloc = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSAllocatePages", "cs_6_0");
+    const auto csHits = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSProcessCacheHits", "cs_6_0");
+    if (!csHits.success) return false;
+    const auto csGather = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSGatherAvailableSlots", "cs_6_0");
+    if (!csGather.success) return false;
+    const auto csAlloc = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSAllocateNewPages", "cs_6_0");
     if (!csAlloc.success) return false;
     const auto csBuild = compile("virtual_shadow_map/vsm_page_manage.hlsl", "CSBuildShadowDraws", "cs_6_0");
     if (!csBuild.success) return false;
@@ -996,9 +1178,12 @@ bool VirtualShadowMapSample::BuildPipelines(GfxContext& gfx) {
             }
             return true;
         };
-        if (!makeCs(csClear, clearPageTablePso_, "CSClearPageTable")) return false;
+        if (!makeCs(csBegin, beginFrameCachePso_, "CSBeginFrameCache")) return false;
+        if (!makeCs(csInvDyn, invalidateDynamicPso_, "CSInvalidateDynamicPages")) return false;
         if (!makeCs(csMark, markPagesPso_, "CSMarkPages")) return false;
-        if (!makeCs(csAlloc, allocatePagesPso_, "CSAllocatePages")) return false;
+        if (!makeCs(csHits, processCacheHitsPso_, "CSProcessCacheHits")) return false;
+        if (!makeCs(csGather, gatherAvailableSlotsPso_, "CSGatherAvailableSlots")) return false;
+        if (!makeCs(csAlloc, allocateNewPagesPso_, "CSAllocateNewPages")) return false;
         if (!makeCs(csBuild, buildShadowDrawsPso_, "CSBuildShadowDraws")) return false;
     }
 
@@ -1191,7 +1376,7 @@ bool VirtualShadowMapSample::BuildPipelines(GfxContext& gfx) {
         poolRange.NumDescriptors = 1;
         poolRange.BaseShaderRegister = 0;
 
-        D3D12_ROOT_PARAMETER params[3]{};
+        D3D12_ROOT_PARAMETER params[4]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor.ShaderRegister = 0;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -1203,6 +1388,10 @@ bool VirtualShadowMapSample::BuildPipelines(GfxContext& gfx) {
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[2].Descriptor.ShaderRegister = 1;
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[3].Descriptor.ShaderRegister = 2;
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_STATIC_SAMPLER_DESC sampler = MakeStaticPointClampSampler(0);
         D3D12_ROOT_SIGNATURE_DESC rsDesc{};
@@ -1247,7 +1436,10 @@ bool VirtualShadowMapSample::CreatePersistentBuffers(GfxContext& gfx) {
     }
 
     if (!CreateUavBuffer(dev, kVsmPageTableEntries * sizeof(uint32_t), pageTableBuffer_, pageTableState_)) return false;
+    if (!CreateUavBuffer(dev, kVsmMaxPhysicalPages * sizeof(VsmPhysicalPageMetaGpu), physicalMetaBuffer_, physicalMetaState_)) return false;
     if (!CreateUavBuffer(dev, kVsmMaxPhysicalPages * sizeof(VsmAllocatedPageGpu), allocatedPagesBuffer_, allocatedPagesState_)) return false;
+    if (!CreateUavBuffer(dev, kVsmMaxPhysicalPages * sizeof(uint32_t), freeSlotsBuffer_, freeSlotsState_)) return false;
+    if (!CreateUavBuffer(dev, kVsmMaxPhysicalPages * sizeof(uint32_t), evictSlotsBuffer_, evictSlotsState_)) return false;
     if (!CreateUavBuffer(dev, kVsmMaxShadowDrawJobs * sizeof(VsmDrawJobGpu), drawJobsBuffer_, drawJobsState_)) return false;
     if (!CreateUavBuffer(dev, kVsmMaxShadowDrawJobs * sizeof(VsmShadowIndirectCommandGpu), shadowIndirectArgsBuffer_, shadowIndirectArgsState_)) return false;
     if (!CreateUavBuffer(dev, sizeof(uint32_t), shadowDrawCountBuffer_, shadowDrawCountState_)) return false;
@@ -1269,30 +1461,17 @@ bool VirtualShadowMapSample::CreatePersistentBuffers(GfxContext& gfx) {
         dev->CreateUnorderedAccessView(res, nullptr, &d, cpuHandle(slot));
     };
 
-    auto makeStructuredSrv = [&](uint32_t slot, ID3D12Resource* res, UINT count, UINT stride) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = DXGI_FORMAT_UNKNOWN;
-        d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        d.Buffer.NumElements = count;
-        d.Buffer.StructureByteStride = stride;
-        dev->CreateShaderResourceView(res, &d, cpuHandle(slot));
-    };
-
-    // UAVs at slots 2..8
-    makeStructuredUav(2, pageTableBuffer_.Get(), kVsmPageTableEntries, sizeof(uint32_t));
-    makeStructuredUav(3, allocatedPagesBuffer_.Get(), kVsmMaxPhysicalPages, sizeof(VsmAllocatedPageGpu));
-    makeStructuredUav(4, drawJobsBuffer_.Get(), kVsmMaxShadowDrawJobs, sizeof(VsmDrawJobGpu));
-    makeStructuredUav(5, shadowIndirectArgsBuffer_.Get(), kVsmMaxShadowDrawJobs, sizeof(VsmShadowIndirectCommandGpu));
-    makeStructuredUav(6, shadowDrawCountBuffer_.Get(), 1u, sizeof(uint32_t));
-    makeStructuredUav(7, clearIndirectArgsBuffer_.Get(), 1u, sizeof(D3D12_DRAW_ARGUMENTS));
-    makeStructuredUav(8, statsBuffer_.Get(), kStatsUintCount, sizeof(uint32_t));
-
-    // SRVs at slots 9..12
-    makeStructuredSrv(9, pageTableBuffer_.Get(), kVsmPageTableEntries, sizeof(uint32_t));
-    makeStructuredSrv(10, allocatedPagesBuffer_.Get(), kVsmMaxPhysicalPages, sizeof(VsmAllocatedPageGpu));
-    makeStructuredSrv(11, drawJobsBuffer_.Get(), kVsmMaxShadowDrawJobs, sizeof(VsmDrawJobGpu));
-    makeStructuredSrv(12, statsBuffer_.Get(), kStatsUintCount, sizeof(uint32_t));
+    // UAVs at slots 2..11 (register u0..u9)
+    makeStructuredUav(2,  pageTableBuffer_.Get(),          kVsmPageTableEntries,   sizeof(uint32_t));
+    makeStructuredUav(3,  physicalMetaBuffer_.Get(),       kVsmMaxPhysicalPages,   sizeof(VsmPhysicalPageMetaGpu));
+    makeStructuredUav(4,  allocatedPagesBuffer_.Get(),     kVsmMaxPhysicalPages,   sizeof(VsmAllocatedPageGpu));
+    makeStructuredUav(5,  freeSlotsBuffer_.Get(),          kVsmMaxPhysicalPages,   sizeof(uint32_t));
+    makeStructuredUav(6,  evictSlotsBuffer_.Get(),         kVsmMaxPhysicalPages,   sizeof(uint32_t));
+    makeStructuredUav(7,  drawJobsBuffer_.Get(),           kVsmMaxShadowDrawJobs,  sizeof(VsmDrawJobGpu));
+    makeStructuredUav(8,  shadowIndirectArgsBuffer_.Get(), kVsmMaxShadowDrawJobs,  sizeof(VsmShadowIndirectCommandGpu));
+    makeStructuredUav(9,  shadowDrawCountBuffer_.Get(),    1u,                     sizeof(uint32_t));
+    makeStructuredUav(10, clearIndirectArgsBuffer_.Get(),  1u,                     sizeof(D3D12_DRAW_ARGUMENTS));
+    makeStructuredUav(11, statsBuffer_.Get(),              kStatsUintCount,        sizeof(uint32_t));
 
     return true;
 }
@@ -1421,6 +1600,8 @@ bool VirtualShadowMapSample::RebuildSceneWithHero(GfxContext& gfx, const MeshDat
     }
     activeHeroLabel_ = label;
     heroTriangles_ = static_cast<uint32_t>(heroMesh.indices.size() / 3u);
+    forceFullInvalidate_ = true;
+    hasPrevOrigins_ = false;
     statsReadbackValid_.fill(false);
     return true;
 }
@@ -1462,7 +1643,7 @@ SampleEntry MakeVirtualShadowMapSample() {
     SampleEntry entry{};
     entry.info.id = "virtual_shadow_map";
     entry.info.name = "Virtual Shadow Maps (Clipmap VSM)";
-    entry.info.description = "GPU-driven on-demand Clipmap VSM paging with SV_ClipDistance[4] and ExecuteIndirect (SM 6.0).";
+    entry.info.description = "GPU-driven Clipmap VSM with persistent toroidal page cache, LRU eviction, dynamic dirty redraw, and A/B benchmark (SM 6.0).";
     entry.info.tags = { "Phase2", "Shadow", "VSM", "GPU-Driven" };
     entry.factory = []() { return std::make_unique<VirtualShadowMapSample>(); };
     return entry;

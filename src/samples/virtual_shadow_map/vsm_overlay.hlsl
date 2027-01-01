@@ -3,6 +3,7 @@
 ConstantBuffer<VsmSceneCB> gScene : register(b0);
 Texture2D<float> gPhysicalPool : register(t0);
 StructuredBuffer<uint> gStats : register(t1);
+StructuredBuffer<VsmPhysicalPageMetaGpu> gPhysicalMeta : register(t2);
 SamplerState gPointClamp : register(s0);
 
 struct VSOutput {
@@ -16,6 +17,13 @@ VSOutput VSMain(uint vid : SV_VertexID) {
     outV.position = float4(pos, 0.0f, 1.0f);
     outV.uv = float2(pos.x * 0.5f + 0.5f, 0.5f - pos.y * 0.5f);
     return outV;
+}
+
+float3 StatusColorForFlags(uint flags) {
+    if (flags == VSM_PHYS_FLAG_HIT)            return float3(0.22f, 0.85f, 0.36f); // Green
+    if (flags == VSM_PHYS_FLAG_DIRTY_REDRAWN)  return float3(0.95f, 0.24f, 0.20f); // Red
+    if (flags == VSM_PHYS_FLAG_NEWLY_ALLOCATED)return float3(0.95f, 0.82f, 0.18f); // Yellow
+    return float3(0.24f, 0.52f, 0.92f);                                            // Blue (Idle/Cached)
 }
 
 float4 PSPoolPreview(VSOutput input) : SV_TARGET {
@@ -34,14 +42,19 @@ float4 PSPoolPreview(VSOutput input) : SV_TARGET {
     float2 localUv = frac(tileF);
     uint tileIdx = tile.y * pagesPerAxis + tile.x;
 
-    uint allocatedCount = min(gStats[1], gScene.poolCapacity);
-    bool isAllocated = tileIdx < allocatedCount;
+    VsmPhysicalPageMetaGpu meta = gPhysicalMeta[tileIdx];
+    bool isAllocated = (meta.state == VSM_PHYS_STATE_ALLOCATED);
 
     float3 col;
+    float3 statusCol = isAllocated ? StatusColorForFlags(meta.flags) : float3(0.25f, 0.27f, 0.32f);
     if (isAllocated) {
         float d = gPhysicalPool.SampleLevel(gPointClamp, boardUv, 0.0f);
         float vis = (d < 0.9999f) ? saturate(pow(1.0f - d, 0.65f)) : 0.08f;
         col = float3(vis * 0.92f, vis * 0.96f, vis);
+        // Subtle status header band along top edge of each tile
+        if (localUv.y < 0.12f) {
+            col = lerp(col, statusCol, 0.80f);
+        }
     } else {
         float hatch = step(0.5f, frac((tileF.x + tileF.y) * 4.0f));
         col = lerp(float3(0.09f, 0.10f, 0.13f), float3(0.14f, 0.12f, 0.15f), hatch);
@@ -51,8 +64,7 @@ float4 PSPoolPreview(VSOutput input) : SV_TARGET {
     float borderThickness = max(0.02f, 0.03f * (float(pagesPerAxis) / 16.0f));
     float edge = min(min(localUv.x, 1.0f - localUv.x), min(localUv.y, 1.0f - localUv.y));
     if (edge < borderThickness) {
-        float3 gridCol = isAllocated ? float3(0.24f, 0.72f, 0.42f) : float3(0.25f, 0.27f, 0.32f);
-        col = lerp(col, gridCol, 0.75f);
+        col = lerp(col, statusCol, isAllocated ? 0.85f : 0.70f);
     }
 
     // Outer frame border

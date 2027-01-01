@@ -31,16 +31,27 @@ public:
     void SetFilterMode(VsmFilterMode mode) { filterMode_ = mode; }
     void SetVizMode(VsmVizMode mode) { vizMode_ = mode; }
     void SetClipmapLevelCount(uint32_t count);
+    void SetEnablePageCache(bool enable);
+    void InvalidateCache() { forceFullInvalidate_ = true; }
+    void SetDynamicCasterCount(uint32_t count);
+    void SetPauseAnimation(bool pause) { pauseAnimation_ = pause; }
 
     uint32_t PhysicalPoolResolution() const { return poolResolution_; }
     VsmFilterMode FilterMode() const { return filterMode_; }
     VsmVizMode VizMode() const { return vizMode_; }
+    bool EnablePageCache() const { return enablePageCache_; }
+    uint32_t DynamicCasterCount() const { return activeDynamicCount_; }
     const GpuPassProfiler& Profiler() const { return gpuProfiler_; }
 
     uint32_t LastRequestedPages() const { return lastRequestedPages_; }
     uint32_t LastAllocatedPages() const { return lastAllocatedPages_; }
     uint32_t LastOverflowPages() const { return lastOverflowPages_; }
     uint32_t LastShadowDrawCount() const { return lastShadowDrawCount_; }
+    uint32_t LastCacheHitPages() const { return lastCacheHitPages_; }
+    uint32_t LastDirtyRedrawnPages() const { return lastDirtyRedrawnPages_; }
+    uint32_t LastNewlyAllocatedPages() const { return lastNewlyAllocatedPages_; }
+    uint32_t LastEvictedPages() const { return lastEvictedPages_; }
+    uint32_t LastPoolUsedPages() const { return lastPoolUsedPages_; }
 
 private:
     static constexpr uint32_t kMaxFrames = 2;
@@ -68,6 +79,7 @@ private:
     void RefreshExternalModelList();
 
     DirectX::XMFLOAT3 ComputeLightDirTowardLight() const;
+    GpuPathSnapshot BuildLiveSnapshot() const;
     void TransitionTrackedBuffer(
         ID3D12GraphicsCommandList* cmd,
         ID3D12Resource* res,
@@ -80,9 +92,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> prepassPso_;
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> pageManageRootSig_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> clearPageTablePso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> beginFrameCachePso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> invalidateDynamicPso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> markPagesPso_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> allocatePagesPso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> processCacheHitsPso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> gatherAvailableSlotsPso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> allocateNewPagesPso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> buildShadowDrawsPso_;
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> shadowRasterRootSig_;
@@ -101,8 +116,8 @@ private:
     // srvUavHeap_ slots:
     //   0: mainDepthBuffer_ SRV (R32_FLOAT)
     //   1: physicalPool_ SRV (R32_FLOAT)
-    //   2..8: UAVs (pageTable, allocatedPages, drawJobs, shadowIndirectArgs, shadowDrawCount, clearIndirectArgs, stats)
-    //   9..12: SRVs (pageTable, allocatedPages, drawJobs, stats)
+    //   2..11: UAVs u0..u9 (pageTable, physicalMeta, pagesToRender, freeSlots, evictSlots,
+    //                       drawJobs, shadowIndirectArgs, shadowDrawCount, clearIndirectArgs, stats)
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvUavHeap_;
     UINT srvUavDescSize_ = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap_; // 0 = mainDepth, 1 = physicalPool
@@ -124,8 +139,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> pageTableBuffer_;
     D3D12_RESOURCE_STATES pageTableState_ = D3D12_RESOURCE_STATE_COMMON;
 
+    Microsoft::WRL::ComPtr<ID3D12Resource> physicalMetaBuffer_;
+    D3D12_RESOURCE_STATES physicalMetaState_ = D3D12_RESOURCE_STATE_COMMON;
+
     Microsoft::WRL::ComPtr<ID3D12Resource> allocatedPagesBuffer_;
     D3D12_RESOURCE_STATES allocatedPagesState_ = D3D12_RESOURCE_STATE_COMMON;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> freeSlotsBuffer_;
+    D3D12_RESOURCE_STATES freeSlotsState_ = D3D12_RESOURCE_STATE_COMMON;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> evictSlotsBuffer_;
+    D3D12_RESOURCE_STATES evictSlotsState_ = D3D12_RESOURCE_STATE_COMMON;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> drawJobsBuffer_;
     D3D12_RESOURCE_STATES drawJobsState_ = D3D12_RESOURCE_STATE_COMMON;
@@ -146,6 +170,8 @@ private:
     VsmSceneData scene_{};
     OrbitFlyCamera camera_;
     GpuPassProfiler gpuProfiler_;
+    GpuAbBenchmark abBenchmark_{};
+    GpuPathSnapshot liveSnapshot_{};
     float animationTime_ = 0.0f;
     bool pauseAnimation_ = false;
 
@@ -155,6 +181,25 @@ private:
     uint32_t lastOverflowPages_ = 0;
     uint32_t lastShadowDrawCount_ = 0;
     uint32_t lastDroppedDrawJobs_ = 0;
+    uint32_t lastCacheHitPages_ = 0;
+    uint32_t lastDirtyRedrawnPages_ = 0;
+    uint32_t lastNewlyAllocatedPages_ = 0;
+    uint32_t lastEvictedPages_ = 0;
+    uint32_t lastPoolUsedPages_ = 0;
+
+    // Cache tracking & invalidation state
+    bool enablePageCache_ = true;
+    bool forceFullInvalidate_ = true;
+    bool hasPrevOrigins_ = false;
+    uint32_t currentFrameNumber_ = 0;
+    std::array<int32_t, kVsmMaxClipmapLevels> prevOriginX_{};
+    std::array<int32_t, kVsmMaxClipmapLevels> prevOriginY_{};
+    float prevLightAzimuthDeg_ = 42.0f;
+    float prevLightElevationDeg_ = 48.0f;
+    uint32_t prevLevelCount_ = 4;
+    float prevLevel0WorldSize_ = 16.0f;
+    uint32_t activeDynamicCount_ = 1;
+    int dynamicCountIndex_ = 1; // 0=0, 1=1, 2=4, 3=8
 
     // VSM parameters
     uint32_t levelCount_ = 4;

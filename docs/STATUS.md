@@ -1,39 +1,40 @@
 ﻿# Project Status
 
 ## Current Phase
-- `virtual_shadow_map` Phase 1 完了（`exp/virtual_shadow_map` ブランチ: 完全 GPU-Driven Clipmap VSM オンデマンド仮想ページング基盤、SM 6.0 標準ラスタ + Compute + `ExecuteIndirect` + `SV_ClipDistance[4]`）
+- `virtual_shadow_map` Phase 2 完了（`exp/virtual_shadow_map` ブランチ: 完全 GPU-Driven 永続物理ページキャッシュ（Toroidal Addressing + LRU Eviction）、動的キャスター部分 Dirty 無効化、`0/1/4/8` 体切替、`CacheStatus` 可視化、`Cached vs Uncached` A/B ベンチマーク）
 
 ## Implemented Architecture & Key Files
-- Core (`src/core/`), App (`src/app/`), Optional Utils (`src/utils/`): 既存実装のまま無変更（Thin Core 原則厳守）。
-- Samples (`src/samples/`, `register_samples.cpp` で 7 件登録):
-  - `clear_color`, `hello_triangle`, `meshlet`, `meshlet_lod`, `impostor`, `shadow_csm`（既存 6 サンプルは未変更）
-  - `virtual_shadow_map` (`src/samples/virtual_shadow_map/`):
-    - `vsm_math.{h,cpp}`: `VsmClipmapLevel` / `ComputeVsmClipmaps`（ページ単位スナップ・2倍単調拡大）、`ComputeVsmPageLocalNdc` / `RemapVsmPageLocalToPoolNdc`、`VsmObjectGpu`（128B）、`BuildVsmValidationScene`（100m×100m・柱/アーチ/階段/細い縦柵/中遠景ブロック/動的浮遊キャスター・外部モデル差し替え対応ヒーロー枠）、`UpdateVsmDynamicObjectTransform`
-    - `vsm_common.hlsli`: 仮想 `4096×4096`（`32×32` ページ × `128×128`）、最大 6 Clipmap レベル、ビットパック Page Table、`SelectVsmClipmapLevel`（距離/FoV/解像度ベース + 範囲外昇格）、可視化カラー関数
-    - `vsm_prepass.hlsl` (`vs_6_0`): メインカメラ深度プリパス（`R32_TYPELESS` / DSV `D32_FLOAT` / SRV `R32_FLOAT`）
-    - `vsm_page_manage.hlsl` (`cs_6_0`): `CSClearPageTable` / `CSMarkPages` / `CSAllocatePages` / `CSBuildShadowDraws`（オブジェクト×割当ページ AABB 交差判定、上限クランプ、Clear/Shadow 間接コマンド＆統計生成）
-    - `vsm_shadow_raster.hlsl` (`vs_6_0`): `VSClearTile`（割当済み物理タイルのみ `z=1.0` クリア）、`VSShadow`（`gJobIndex` ルート定数 + `SV_ClipDistance0` 4 辺クリップ + Pancaking `DepthClipEnable=FALSE`）
-    - `vsm_main.hlsl` (`vs_6_0` / `ps_6_0`): Forward ライティング＋Coarse レベルフォールバック付き VSM 評価、`Hard` / `PCF 3x3`（タイル内 0.5 texel クランプ）、`Shaded` / `ShadowFactorOnly` / `ClipmapLevel` / `VirtualPageGrid` 可視化
-    - `vsm_overlay.hlsl` (`vs_6_0` / `ps_6_0`): `PhysicalPoolPreview`（物理プール深度・タイル境界・割当/空き・Overflow 枠表示）
-    - `vsm_sample.{h,cpp}`: 6 パス GPU-Driven 実行、`GpuPassProfiler` 4 パス計測（Prepass / Mark & Alloc CS / Clear & Raster / Main Shading）、Stats Readback、物理プール動的切替（`512/1024/2048/4096`）、外部モデルブラウザ
-- Verification (`scripts/verify.ps1`, `tests/test_main.cpp`):
-  - `gfxbox_tests`: `--suite unit`（VSM Clipmap 2倍単調性・ページスナップ不変性・4隅 NDC リマップ・シーン/AABB 検証追加）、`--suite shaders`（SM 6.0 11 エントリポイント追加、計 48 エントリ + 異常系）、`--suite d3d12`（`VirtualShadowMapSample` ページング・Hard/PCF3x3・全 VizMode・512/1024/2048 プール切替・リサイズ・D3D12 Error 0 / Live Object 0）
-  - `CMakeLists.txt`: `cli.list_virtual_shadow_map`、`smoke.virtual_shadow_map`（非単色 PNG 検証）追加
+- Core (`src/core/`), App (`src/app/`), Optional Utils (`src/utils/`), 既存 6 サンプル: 無変更（Thin Core 原則厳守）。
+- `src/samples/virtual_shadow_map/`（全シェーダー SM 6.0）:
+  - `vsm_math.{h,cpp}`: `kVsmMaxDynamicCasters = 8`, `VsmVizMode::CacheStatus`, `VsmPhysicalPageMetaGpu` (32B), `VsmObjectGpu` (160B, `prevAabbMin/Max` + `isActive`/`movedFlag`), `VsmWrapPageCoord`, `IsVsmPageInvalidatedByScroll`, `VsmDynamicCasterInfo`, `UpdateVsmDynamicCasters`（軌道・半径・高さ・角速度の異なる 8 体）
+  - `vsm_common.hlsli`: `DIRTY` / `NEWLY_ALLOCATED` / `DIRTY_REDRAWN` / `OVERFLOW` ビットフラグ、`VsmPhysicalPageMetaGpu`、Toroidal 座標変換（`LightNdcToUv` の Y 反転に整合した `VsmLocalToWorldPage` / `VsmLocalToWrappedPage` / `VsmWrappedToLocalPage` / `IsVsmPageInvalidatedByScroll`）、`VsmSceneCB` (880B)
+  - `vsm_page_manage.hlsl` (`cs_6_0`, 7 段レースフリー Compute パイプライン): `CSBeginFrameCache` / `CSInvalidateDynamicPages` / `CSMarkPages` / `CSProcessCacheHits` / `CSGatherAvailableSlots` / `CSAllocateNewPages` / `CSBuildShadowDraws`（`gPagesToRender` 0 件時は Clear / Shadow とも 0 Draw）
+  - `vsm_main.hlsl`: Toroidal Page Table 参照、ワールド座標安定 `VirtualPageGrid` ハッシュ、`CacheStatus` 可視化（緑=Hit / 赤=Dirty / 黄=New / マゼンタ=Overflow）
+  - `vsm_overlay.hlsl`: `PhysicalPoolPreview` を `gPhysicalMeta` 駆動化し、タイル上帯・枠色で Hit(緑) / Dirty(赤) / New(黄) / Idle(青) / Free(暗灰) を識別
+  - `vsm_shadow_raster.hlsl`: 既存通り `gPagesToRender` を `SV_ClipDistance[4]` + Pancaking でラスタ化
+  - `vsm_sample.{h,cpp}`: 10 UAV 永続キャッシュバッファ、Full Invalidate トリガー、16 uint Stats Readback、UI 拡張（`Enable Page Cache`, `Invalidate Cache`, `Dynamic Casters 0/1/4/8`, `Cache Status`, キャッシュ統計）、`GpuAbBenchmark` による `VSM Cached vs VSM Uncached` 同一カメラ A/B 比較（終了後自動復帰）
+- `CMakeLists.txt` / `tests/test_main.cpp`:
+  - `vsm_page_manage.hlsl` 全 7 エントリポイントを登録・同期検証
+  - `--suite unit`: `VsmWrapPageCoord`（正負・32周期）、`IsVsmPageInvalidatedByScroll`、`UpdateVsmDynamicCasters`（`0/1/4/8`・静止時 `moved==0`）
+  - `--suite d3d12`: 静的 100% ヒット & 0 Draw、Uncached 0% ヒット、`InvalidateCache`、動的 `1/4/8`、`CacheStatus` PNG、512 プール Overflow 経路を D3D12 Error 0 / Live Object 0 で検証
 
 ## Design Decisions & Deviations
-- Phase 1 は毎フレームのオンデマンド割当・クリア・描画に絞り、永続ページキャッシュ（Toroidal Shift 再利用）や部分 Dirty 無効化は Phase 2 へ分離。
-- 物理プール（`R32_TYPELESS`）は作成・リサイズ時に一度全クリアし、未割当タイルが `PhysicalPoolPreview` で不定値にならないよう保護。
-- `ShadowFactorOnly` / `ClipmapLevel` / `VirtualPageGrid` で Overflow 時はマゼンタ表示および Coarse レベルへの自動フォールバックを実施。
-- 目視確認で見つかった地面/球面のシャドウアクネ（モアレ）を解消するため、`vsm_main.hlsl` の深度バイアス係数を `texelWorld / orthoDepth` ベースに調整（`constantBias=0.003`, `slopeScaledBias=0.008`）し、`OnGui` に `ImGuiCond_FirstUseEver` で初期配置を追加。
-- `vsm_sample.cpp` の未使用引数 `gfx` 警告（C4100）を解消しビルド警告 0 を達成。
+- 単一物理プール上の永続キャッシュ＋部分 Dirty 再描画に絞り、Static/Dynamic 二層プール分離・SMRT はスコープ外。
+- `CSBeginFrameCache` では各 `mapped` スロットが固有の `physSlot` を所有するため、スクロール押し出し解放とフラグ整理がレースフリーで完結。
+- `CSAllocateNewPages` で Eviction 時は `lastUsedFrame < currentFrame` の未使用スロットのみを再利用し、旧オーナーの Page Table エントリをクリアしてから再割当。
+- `VsmObjectGpu` の `aabbMax.w` (`isActive`) / `prevAabbMax.w` (`movedFlag`) を使い、非アクティブおよび一時停止中の不要な描画・Dirty 化を抑制。
 
 ## Measurements & Next TODO
-- Verification (2026-12-31, Debug / `vs2026-x64`):
-  - `pwsh -File .\scripts\verify.ps1`: ビルド警告 0 / エラー 0、CTest `21/21 passed` (`100%`, 14.30 sec)
-  - `gfxbox.exe --sample virtual_shadow_map --frames 5 --strict-d3d12 --warp --no-ui`: 終了コード 0
-  - スクリーンショット目視確認済み: `build/vs2026-x64/artifacts/test_virtual_shadow_map.png`（バイアス調整後、ヒーロー球・地面・柱・アーチ・階段・細い縦柵・遠景タワーともアクネ/Z-fighting なしで良好）
-- 既知の制約・前提: 外部 3D モデルは `assets/external/` へローカル配置（`.gitignore` 除外・非コミット）。
-- Next TODO (Phase 2):
-  - 永続物理ページキャッシュ（Toroidal Wrapping によるカメラ移動時の既存ページ再利用）
-  - 動的キャスターおよびライト変更時の部分 Dirty 無効化
-  - `Cached vs Uncached` A/B ベンチマーク統合と `exp/virtual_shadow_map` ブランチのマージ検討
+- Verification (2027-01-01, Debug / `vs2026-x64`):
+  - `pwsh -File .\scripts\verify.ps1`: ビルド警告 0 / エラー 0、CTest `21/21 passed` (`100%`, 17.48 sec)
+  - `gfxbox.exe --sample virtual_shadow_map --frames 10 --strict-d3d12 --warp --no-ui`: 終了コード 0
+  - `gfxbox_tests.exe --suite d3d12` 実測キャッシュ統計 (2048x2048 プール / 256p):
+    - Static Cached (`Dynamic=0`): `req=193, hit=193 (100.0%), dirty=0, new=0, draws=0, poolUsed=193`
+    - Static Uncached (`Dynamic=0`): `req=193, hit=0 (0.0%), new=193, draws=386`
+    - Dynamic Cached: `1体 hit=187/193 (dirty=6, draws=34)` / `4体 hit=182/193 (dirty=11, draws=66)` / `8体 hit=171/192 (dirty=21, draws=99)`
+    - Pool 512 (16p): `requested=189, poolUsed=16, evicted=0, overflow=173, draws=22`（クラッシュなし・Coarse フォールバック確認）
+  - スクリーンショット目視確認済み: `artifacts/test_vsm_cache_status.png`, `artifacts/test_vsm_pool_preview.png`, `build/vs2026-x64/artifacts/test_virtual_shadow_map.png`
+- 既知の制約: 外部 3D モデルは `assets/external/` へローカル配置（`.gitignore` 除外）。
+- Next TODO (Phase 3 候補):
+  - Static / Dynamic 2 レイヤー物理ページ分離（動的オブジェクト移動時の静的影再ラスタ回避）
+  - SMRT ソフトシャドウ / Clipmap 境界ブレンド、および `exp/virtual_shadow_map` の `main` 統合判断

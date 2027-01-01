@@ -403,7 +403,13 @@ gfxbox_register_shader(
 gfxbox_register_shader(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
     DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
-    ENTRY "CSClearPageTable"
+    ENTRY "CSBeginFrameCache"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSInvalidateDynamicPages"
     PROFILE "cs_6_0"
 )
 gfxbox_register_shader(
@@ -415,7 +421,19 @@ gfxbox_register_shader(
 gfxbox_register_shader(
     SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
     DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
-    ENTRY "CSAllocatePages"
+    ENTRY "CSProcessCacheHits"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSGatherAvailableSlots"
+    PROFILE "cs_6_0"
+)
+gfxbox_register_shader(
+    SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/samples/virtual_shadow_map/vsm_page_manage.hlsl"
+    DEST_REL "virtual_shadow_map/vsm_page_manage.hlsl"
+    ENTRY "CSAllocateNewPages"
     PROFILE "cs_6_0"
 )
 gfxbox_register_shader(

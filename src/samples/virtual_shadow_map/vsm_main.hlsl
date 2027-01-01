@@ -76,8 +76,8 @@ float4 PSMain(VSOutput input) : SV_TARGET {
 
     uint startLevel = SelectVsmClipmapLevel(input.worldPos, gScene);
     uint usedLevel = startLevel;
-    uint usedVx = 0u;
-    uint usedVy = 0u;
+    uint usedEntryFlags = 0u;
+    int2 usedWorldPage = int2(0, 0);
     float2 usedLocalUv = float2(0.0f, 0.0f);
     bool foundMapped = false;
     bool wasOverflow = false;
@@ -103,7 +103,8 @@ float4 PSMain(VSOutput input) : SV_TARGET {
         uint vy = min(uint(pageCoord.y), VSM_VIRTUAL_PAGES - 1u);
         float2 localUv = frac(pageCoord);
 
-        uint entry = gPageTable[PageTableIndex(lv, vx, vy)];
+        uint2 wrapped = VsmLocalToWrappedPage(vx, vy, lvl.origin.xy);
+        uint entry = gPageTable[PageTableIndex(lv, wrapped.x, wrapped.y)];
         if (lv == startLevel && (entry & VSM_PAGE_FLAG_OVERFLOW) != 0u) {
             wasOverflow = true;
         }
@@ -116,8 +117,8 @@ float4 PSMain(VSOutput input) : SV_TARGET {
 
             shadow = SamplePhysicalTileShadow(phys.x, phys.y, localUv, compareDepth);
             usedLevel = lv;
-            usedVx = vx;
-            usedVy = vy;
+            usedEntryFlags = entry & VSM_PAGE_FLAGS_MASK;
+            usedWorldPage = VsmLocalToWorldPage(vx, vy, lvl.origin.xy);
             usedLocalUv = localUv;
             foundMapped = true;
             break;
@@ -144,7 +145,7 @@ float4 PSMain(VSOutput input) : SV_TARGET {
         if (!foundMapped || wasOverflow) {
             baseCol = float3(1.0f, 0.08f, 0.85f); // Magenta for overflow / unmapped
         } else {
-            baseCol = HashPageColor(usedLevel, usedVx, usedVy);
+            baseCol = HashPageColor(usedLevel, uint(usedWorldPage.x), uint(usedWorldPage.y));
             float2 distToEdge = min(usedLocalUv, 1.0f - usedLocalUv);
             float edge = min(distToEdge.x, distToEdge.y);
             if (edge < 0.025f) {
@@ -152,6 +153,26 @@ float4 PSMain(VSOutput input) : SV_TARGET {
             }
         }
         float shade = (0.45f + 0.55f * ndotl) * (0.50f + 0.50f * shadow);
+        return float4(baseCol * shade, 1.0f);
+    }
+
+    if (gScene.vizMode == VSM_VIZ_CACHE_STATUS) {
+        float3 baseCol;
+        if (!foundMapped || wasOverflow) {
+            baseCol = float3(0.95f, 0.10f, 0.85f); // Magenta: Overflow / Coarse fallback
+        } else if ((usedEntryFlags & VSM_PAGE_FLAG_NEWLY_ALLOCATED) != 0u) {
+            baseCol = float3(0.95f, 0.82f, 0.18f); // Yellow: Newly allocated / evicted & reallocated
+        } else if ((usedEntryFlags & VSM_PAGE_FLAG_DIRTY_REDRAWN) != 0u) {
+            baseCol = float3(0.95f, 0.22f, 0.20f); // Red: Dirty redrawn
+        } else {
+            baseCol = float3(0.22f, 0.85f, 0.36f); // Green: Cache hit
+        }
+        float2 distToEdge = min(usedLocalUv, 1.0f - usedLocalUv);
+        float edge = min(distToEdge.x, distToEdge.y);
+        if (edge < 0.022f) {
+            baseCol = lerp(baseCol, float3(0.05f, 0.05f, 0.08f), 0.70f);
+        }
+        float shade = (0.45f + 0.55f * ndotl) * (0.55f + 0.45f * shadow);
         return float4(baseCol * shade, 1.0f);
     }
 

@@ -5,28 +5,93 @@ StructuredBuffer<VsmObjectGpu> gObjects : register(t0);
 Texture2D<float> gMainDepth : register(t1);
 
 RWStructuredBuffer<uint> gPageTable : register(u0);
-RWStructuredBuffer<VsmAllocatedPage> gAllocatedPages : register(u1);
-RWStructuredBuffer<VsmDrawJob> gDrawJobs : register(u2);
-RWStructuredBuffer<VsmShadowIndirectCommand> gShadowIndirectArgs : register(u3);
-RWStructuredBuffer<uint> gShadowDrawCount : register(u4);
-RWStructuredBuffer<VsmClearIndirectArgs> gClearIndirectArgs : register(u5);
-RWStructuredBuffer<uint> gStats : register(u6);
+RWStructuredBuffer<VsmPhysicalPageMetaGpu> gPhysicalMeta : register(u1);
+RWStructuredBuffer<VsmAllocatedPage> gPagesToRender : register(u2);
+RWStructuredBuffer<uint> gFreeSlots : register(u3);
+RWStructuredBuffer<uint> gEvictSlots : register(u4);
+RWStructuredBuffer<VsmDrawJob> gDrawJobs : register(u5);
+RWStructuredBuffer<VsmShadowIndirectCommand> gShadowIndirectArgs : register(u6);
+RWStructuredBuffer<uint> gShadowDrawCount : register(u7);
+RWStructuredBuffer<VsmClearIndirectArgs> gClearIndirectArgs : register(u8);
+RWStructuredBuffer<uint> gStats : register(u9);
 
-// gStats layout:
-//   [0]: requestedPages
-//   [1]: rawAllocatedAttemptCount (clamp to poolCapacity for actual allocated count)
-//   [2]: overflowPages
-//   [3]: rawDrawJobAttemptCount (clamp to maxDrawJobs for actual shadow draw count)
-//   [4]: droppedDrawJobs
+// gStats layout (16 uints):
+//   [0]:  requestedPages
+//   [1]:  pagesToRenderCount (DirtyRedrawn + NewlyAllocated)
+//   [2]:  overflowPages
+//   [3]:  rawDrawJobAttemptCount (clamp to maxDrawJobs for actual shadow draw count)
+//   [4]:  droppedDrawJobs
+//   [5]:  cacheHitPages
+//   [6]:  dirtyRedrawnPages
+//   [7]:  newlyAllocatedPages
+//   [8]:  evictedPages
+//   [9]:  poolUsedPages
+//   [10]: freeCount
+//   [11]: freeCursor
+//   [12]: evictCount
+//   [13]: evictCursor
+//   [14]: pad0
+//   [15]: pad1
+
+void ZeroPhysicalMeta(uint physSlot) {
+    VsmPhysicalPageMetaGpu meta;
+    meta.state = VSM_PHYS_STATE_FREE;
+    meta.level = 0u;
+    meta.worldPageX = 0;
+    meta.worldPageY = 0;
+    meta.lastUsedFrame = 0u;
+    meta.flags = VSM_PHYS_FLAG_IDLE_CACHED;
+    meta.pad0 = 0u;
+    meta.pad1 = 0u;
+    gPhysicalMeta[physSlot] = meta;
+}
+
+void MarkObjectAabbDirtyForLevel(float3 bMin, float3 bMax, uint level) {
+    VsmClipmapLevelGpu lvl = gScene.levels[level];
+    float2 uvMin = float2(1e9f, 1e9f);
+    float2 uvMax = float2(-1e9f, -1e9f);
+    float zMin = 1e9f;
+
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i) {
+        float3 corner = float3(
+            (i & 1u) ? bMax.x : bMin.x,
+            (i & 2u) ? bMax.y : bMin.y,
+            (i & 4u) ? bMax.z : bMin.z);
+        float4 lc = mul(float4(corner, 1.0f), lvl.lightViewProj);
+        float2 uv = LightNdcToUv(lc.xy);
+        uvMin = min(uvMin, uv);
+        uvMax = max(uvMax, uv);
+        zMin = min(zMin, lc.z);
+    }
+
+    if (zMin > 1.0f || uvMax.x < 0.0f || uvMin.x >= 1.0f || uvMax.y < 0.0f || uvMin.y >= 1.0f) {
+        return;
+    }
+
+    float maxIdx = float(VSM_VIRTUAL_PAGES - 1u);
+    uint minVx = uint(clamp(floor(uvMin.x * float(VSM_VIRTUAL_PAGES)), 0.0f, maxIdx));
+    uint maxVx = uint(clamp(floor(uvMax.x * float(VSM_VIRTUAL_PAGES)), 0.0f, maxIdx));
+    uint minVy = uint(clamp(floor(uvMin.y * float(VSM_VIRTUAL_PAGES)), 0.0f, maxIdx));
+    uint maxVy = uint(clamp(floor(uvMax.y * float(VSM_VIRTUAL_PAGES)), 0.0f, maxIdx));
+
+    for (uint vy = minVy; vy <= maxVy; ++vy) {
+        for (uint vx = minVx; vx <= maxVx; ++vx) {
+            uint2 wrapped = VsmLocalToWrappedPage(vx, vy, lvl.origin.xy);
+            uint ptIdx = PageTableIndex(level, wrapped.x, wrapped.y);
+            if ((gPageTable[ptIdx] & VSM_PAGE_FLAG_MAPPED) != 0u) {
+                InterlockedOr(gPageTable[ptIdx], VSM_PAGE_FLAG_DIRTY);
+            }
+        }
+    }
+}
 
 [numthreads(64, 1, 1)]
-void CSClearPageTable(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x < VSM_PAGE_TABLE_ENTRIES) {
-        gPageTable[dtid.x] = 0u;
-    }
-    if (dtid.x == 0u) {
+void CSBeginFrameCache(uint3 dtid : SV_DispatchThreadID) {
+    uint idx = dtid.x;
+    if (idx == 0u) {
         [unroll]
-        for (uint i = 0u; i < 8u; ++i) {
+        for (uint i = 0u; i < 16u; ++i) {
             gStats[i] = 0u;
         }
         gShadowDrawCount[0] = 0u;
@@ -36,6 +101,77 @@ void CSClearPageTable(uint3 dtid : SV_DispatchThreadID) {
         clearArgs.startVertexLocation = 0u;
         clearArgs.startInstanceLocation = 0u;
         gClearIndirectArgs[0] = clearArgs;
+    }
+
+    bool fullReset = (gScene.forceFullInvalidate != 0u) || (gScene.enablePageCache == 0u);
+    if (fullReset) {
+        if (idx < VSM_PAGE_TABLE_ENTRIES) {
+            gPageTable[idx] = 0u;
+        }
+        if (idx < VSM_MAX_PHYSICAL_PAGES) {
+            ZeroPhysicalMeta(idx);
+        }
+        return;
+    }
+
+    if (idx >= VSM_PAGE_TABLE_ENTRIES) {
+        return;
+    }
+
+    uint entry = gPageTable[idx];
+    if ((entry & VSM_PAGE_FLAG_MAPPED) == 0u) {
+        gPageTable[idx] = 0u;
+        return;
+    }
+
+    uint level = idx / VSM_PAGES_PER_LEVEL;
+    uint rem = idx % VSM_PAGES_PER_LEVEL;
+    uint wx = rem % VSM_VIRTUAL_PAGES;
+    uint wy = rem / VSM_VIRTUAL_PAGES;
+
+    uint2 phys = UnpackPhysPage(entry);
+    uint pagesPerAxis = max(gScene.poolPagesPerAxis, 1u);
+    uint physSlot = phys.y * pagesPerAxis + phys.x;
+
+    VsmClipmapLevelGpu lvl = gScene.levels[level];
+    bool invalidated = (level >= gScene.levelCount) ||
+                       IsVsmPageInvalidatedByScroll(lvl.origin.zw, lvl.origin.xy, wx, wy);
+
+    if (invalidated) {
+        gPageTable[idx] = 0u;
+        if (physSlot < gScene.poolCapacity) {
+            ZeroPhysicalMeta(physSlot);
+        }
+    } else {
+        uint keptFlags = entry & (VSM_PAGE_FLAG_MAPPED | VSM_PAGE_FLAG_DIRTY);
+        gPageTable[idx] = PackPageTableEntry(keptFlags, phys.x, phys.y);
+        if (physSlot < gScene.poolCapacity) {
+            gPhysicalMeta[physSlot].flags = VSM_PHYS_FLAG_IDLE_CACHED;
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSInvalidateDynamicPages(uint3 dtid : SV_DispatchThreadID) {
+    if (gScene.forceFullInvalidate != 0u || gScene.enablePageCache == 0u) {
+        return;
+    }
+
+    uint objIdx = dtid.x;
+    if (objIdx >= gScene.objectCount) {
+        return;
+    }
+
+    VsmObjectGpu obj = gObjects[objIdx];
+    // Skip static, inactive, or stationary/paused objects
+    if (obj.aabbMin.w < 0.5f || obj.aabbMax.w < 0.5f || obj.prevAabbMax.w < 0.5f) {
+        return;
+    }
+
+    [loop]
+    for (uint lv = 0u; lv < gScene.levelCount; ++lv) {
+        MarkObjectAabbDirtyForLevel(obj.prevAabbMin.xyz, obj.prevAabbMax.xyz, lv);
+        MarkObjectAabbDirtyForLevel(obj.aabbMin.xyz, obj.aabbMax.xyz, lv);
     }
 }
 
@@ -67,12 +203,13 @@ void CSMarkPages(uint3 dtid : SV_DispatchThreadID) {
 
     uint vx = min(uint(lightUv.x * float(VSM_VIRTUAL_PAGES)), VSM_VIRTUAL_PAGES - 1u);
     uint vy = min(uint(lightUv.y * float(VSM_VIRTUAL_PAGES)), VSM_VIRTUAL_PAGES - 1u);
-    uint entryIdx = PageTableIndex(level, vx, vy);
+    uint2 wrapped = VsmLocalToWrappedPage(vx, vy, gScene.levels[level].origin.xy);
+    uint entryIdx = PageTableIndex(level, wrapped.x, wrapped.y);
     InterlockedOr(gPageTable[entryIdx], VSM_PAGE_FLAG_REQUESTED);
 }
 
 [numthreads(64, 1, 1)]
-void CSAllocatePages(uint3 dtid : SV_DispatchThreadID) {
+void CSProcessCacheHits(uint3 dtid : SV_DispatchThreadID) {
     uint idx = dtid.x;
     if (idx >= VSM_PAGE_TABLE_ENTRIES) {
         return;
@@ -86,39 +223,172 @@ void CSAllocatePages(uint3 dtid : SV_DispatchThreadID) {
     uint dummy;
     InterlockedAdd(gStats[0], 1u, dummy);
 
-    uint slot;
-    InterlockedAdd(gStats[1], 1u, slot);
+    if ((entry & VSM_PAGE_FLAG_MAPPED) == 0u) {
+        return;
+    }
 
-    if (slot < gScene.poolCapacity) {
-        uint pagesPerAxis = max(gScene.poolPagesPerAxis, 1u);
-        uint px = slot % pagesPerAxis;
-        uint py = slot / pagesPerAxis;
-        gPageTable[idx] = PackPageTableEntry(VSM_PAGE_FLAG_REQUESTED | VSM_PAGE_FLAG_MAPPED, px, py);
+    uint2 phys = UnpackPhysPage(entry);
+    uint pagesPerAxis = max(gScene.poolPagesPerAxis, 1u);
+    uint physSlot = phys.y * pagesPerAxis + phys.x;
+    if (physSlot < gScene.poolCapacity) {
+        gPhysicalMeta[physSlot].lastUsedFrame = gScene.currentFrame;
+    }
+
+    if ((entry & VSM_PAGE_FLAG_DIRTY) != 0u) {
+        uint newFlags = VSM_PAGE_FLAG_REQUESTED | VSM_PAGE_FLAG_MAPPED | VSM_PAGE_FLAG_DIRTY_REDRAWN;
+        gPageTable[idx] = PackPageTableEntry(newFlags, phys.x, phys.y);
+
+        if (physSlot < gScene.poolCapacity) {
+            gPhysicalMeta[physSlot].flags = VSM_PHYS_FLAG_DIRTY_REDRAWN;
+        }
 
         uint level = idx / VSM_PAGES_PER_LEVEL;
         uint rem = idx % VSM_PAGES_PER_LEVEL;
-        uint vx = rem % VSM_VIRTUAL_PAGES;
-        uint vy = rem / VSM_VIRTUAL_PAGES;
+        uint wx = rem % VSM_VIRTUAL_PAGES;
+        uint wy = rem / VSM_VIRTUAL_PAGES;
+        uint2 localPage = VsmWrappedToLocalPage(wx, wy, gScene.levels[level].origin.xy);
 
-        VsmAllocatedPage page;
-        page.level = level;
-        page.vx = vx;
-        page.vy = vy;
-        page.packedPhys = (px & 0xFFu) | ((py & 0xFFu) << 8u);
-        gAllocatedPages[slot] = page;
+        uint renderSlot;
+        InterlockedAdd(gStats[1], 1u, renderSlot);
+        if (renderSlot < gScene.poolCapacity) {
+            VsmAllocatedPage page;
+            page.level = level;
+            page.vx = localPage.x;
+            page.vy = localPage.y;
+            page.packedPhys = (phys.x & 0xFFu) | ((phys.y & 0xFFu) << 8u);
+            gPagesToRender[renderSlot] = page;
+        }
+        InterlockedAdd(gStats[6], 1u, dummy);
     } else {
+        if (physSlot < gScene.poolCapacity) {
+            gPhysicalMeta[physSlot].flags = VSM_PHYS_FLAG_HIT;
+        }
+        InterlockedAdd(gStats[5], 1u, dummy);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSGatherAvailableSlots(uint3 dtid : SV_DispatchThreadID) {
+    uint slot = dtid.x;
+    if (slot >= gScene.poolCapacity) {
+        return;
+    }
+
+    VsmPhysicalPageMetaGpu meta = gPhysicalMeta[slot];
+    if (meta.state == VSM_PHYS_STATE_FREE) {
+        uint freeIdx;
+        InterlockedAdd(gStats[10], 1u, freeIdx);
+        gFreeSlots[freeIdx] = slot;
+    } else {
+        uint dummy;
+        InterlockedAdd(gStats[9], 1u, dummy);
+        if (meta.lastUsedFrame < gScene.currentFrame) {
+            uint evictIdx;
+            InterlockedAdd(gStats[12], 1u, evictIdx);
+            gEvictSlots[evictIdx] = slot;
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSAllocateNewPages(uint3 dtid : SV_DispatchThreadID) {
+    uint idx = dtid.x;
+    if (idx >= VSM_PAGE_TABLE_ENTRIES) {
+        return;
+    }
+
+    uint entry = gPageTable[idx];
+    if ((entry & VSM_PAGE_FLAG_REQUESTED) == 0u || (entry & VSM_PAGE_FLAG_MAPPED) != 0u) {
+        return;
+    }
+
+    uint dummy;
+    uint physSlot = 0u;
+    bool gotSlot = false;
+    bool wasEvicted = false;
+
+    uint freeCount = gStats[10];
+    uint freeCursor;
+    InterlockedAdd(gStats[11], 1u, freeCursor);
+    if (freeCursor < freeCount) {
+        physSlot = gFreeSlots[freeCursor];
+        gotSlot = true;
+    } else {
+        uint evictCount = gStats[12];
+        uint evictCursor;
+        InterlockedAdd(gStats[13], 1u, evictCursor);
+        if (evictCursor < evictCount) {
+            physSlot = gEvictSlots[evictCursor];
+            gotSlot = true;
+            wasEvicted = true;
+        }
+    }
+
+    if (!gotSlot || physSlot >= gScene.poolCapacity) {
         gPageTable[idx] = VSM_PAGE_FLAG_REQUESTED | VSM_PAGE_FLAG_OVERFLOW;
         InterlockedAdd(gStats[2], 1u, dummy);
+        return;
     }
+
+    if (wasEvicted) {
+        VsmPhysicalPageMetaGpu oldMeta = gPhysicalMeta[physSlot];
+        uint oldWx = VsmWrapPageCoord(oldMeta.worldPageX);
+        uint oldWy = VsmWrapPageCoord(oldMeta.worldPageY);
+        uint oldPtIdx = PageTableIndex(oldMeta.level, oldWx, oldWy);
+        if (oldPtIdx < VSM_PAGE_TABLE_ENTRIES) {
+            gPageTable[oldPtIdx] = 0u;
+        }
+        InterlockedAdd(gStats[8], 1u, dummy);
+    } else {
+        InterlockedAdd(gStats[9], 1u, dummy);
+    }
+
+    uint pagesPerAxis = max(gScene.poolPagesPerAxis, 1u);
+    uint px = physSlot % pagesPerAxis;
+    uint py = physSlot / pagesPerAxis;
+
+    uint level = idx / VSM_PAGES_PER_LEVEL;
+    uint rem = idx % VSM_PAGES_PER_LEVEL;
+    uint wx = rem % VSM_VIRTUAL_PAGES;
+    uint wy = rem / VSM_VIRTUAL_PAGES;
+    int2 origin = gScene.levels[level].origin.xy;
+    uint2 localPage = VsmWrappedToLocalPage(wx, wy, origin);
+    int2 worldPage = VsmLocalToWorldPage(localPage.x, localPage.y, origin);
+
+    gPageTable[idx] = PackPageTableEntry(
+        VSM_PAGE_FLAG_REQUESTED | VSM_PAGE_FLAG_MAPPED | VSM_PAGE_FLAG_NEWLY_ALLOCATED, px, py);
+
+    VsmPhysicalPageMetaGpu newMeta;
+    newMeta.state = VSM_PHYS_STATE_ALLOCATED;
+    newMeta.level = level;
+    newMeta.worldPageX = worldPage.x;
+    newMeta.worldPageY = worldPage.y;
+    newMeta.lastUsedFrame = gScene.currentFrame;
+    newMeta.flags = VSM_PHYS_FLAG_NEWLY_ALLOCATED;
+    newMeta.pad0 = 0u;
+    newMeta.pad1 = 0u;
+    gPhysicalMeta[physSlot] = newMeta;
+
+    uint renderSlot;
+    InterlockedAdd(gStats[1], 1u, renderSlot);
+    if (renderSlot < gScene.poolCapacity) {
+        VsmAllocatedPage page;
+        page.level = level;
+        page.vx = localPage.x;
+        page.vy = localPage.y;
+        page.packedPhys = (px & 0xFFu) | ((py & 0xFFu) << 8u);
+        gPagesToRender[renderSlot] = page;
+    }
+    InterlockedAdd(gStats[7], 1u, dummy);
 }
 
 [numthreads(8, 8, 1)]
 void CSBuildShadowDraws(uint3 dtid : SV_DispatchThreadID) {
-    uint allocatedCount = min(gStats[1], gScene.poolCapacity);
+    uint pagesToRenderCount = min(gStats[1], gScene.poolCapacity);
     if (dtid.x == 0u && dtid.y == 0u) {
         VsmClearIndirectArgs clearArgs;
         clearArgs.vertexCountPerInstance = 6u;
-        clearArgs.instanceCount = allocatedCount;
+        clearArgs.instanceCount = pagesToRenderCount;
         clearArgs.startVertexLocation = 0u;
         clearArgs.startInstanceLocation = 0u;
         gClearIndirectArgs[0] = clearArgs;
@@ -126,12 +396,16 @@ void CSBuildShadowDraws(uint3 dtid : SV_DispatchThreadID) {
 
     uint objIdx = dtid.x;
     uint allocIdx = dtid.y;
-    if (objIdx >= gScene.objectCount || allocIdx >= allocatedCount) {
+    if (objIdx >= gScene.objectCount || allocIdx >= pagesToRenderCount) {
         return;
     }
 
     VsmObjectGpu obj = gObjects[objIdx];
-    VsmAllocatedPage page = gAllocatedPages[allocIdx];
+    if (obj.aabbMax.w < 0.5f) {
+        return;
+    }
+
+    VsmAllocatedPage page = gPagesToRender[allocIdx];
     float4x4 lightVP = gScene.levels[page.level].lightViewProj;
 
     float2 uvMin = float2(1e9f, 1e9f);
